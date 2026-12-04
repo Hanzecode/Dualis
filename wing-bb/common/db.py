@@ -117,6 +117,47 @@ def init_tables() -> None:
             )
         """))
 
+        # Table 6: Model training run log (tracks performance & timings across runs).
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS model_training_runs (
+                run_id            VARCHAR(36) PRIMARY KEY,
+                trained_at        TIMESTAMP,
+                training_sql      TEXT,
+                training_rows     INTEGER,
+                dev_rows          INTEGER,
+                test_rows         INTEGER,
+                n_weeks           INTEGER,
+                date_min          VARCHAR(32),
+                date_max          VARCHAR(32),
+                best_experiment   VARCHAR(64),
+                best_model_name   VARCHAR(64),
+                best_features_json TEXT,
+                best_params_json  TEXT,
+                baseline_cv_mae   FLOAT,
+                best_cv_mae       FLOAT,
+                tuned_cv_mae      FLOAT,
+                runner_up_model   VARCHAR(64),
+                runner_up_cv_mae  FLOAT,
+                test_mae_log      FLOAT,
+                test_rmse_log     FLOAT,
+                test_r2_log       FLOAT,
+                test_mae_pe       FLOAT,
+                test_rmse_pe      FLOAT,
+                cv_time_s         FLOAT,
+                tune_time_s       FLOAT,
+                total_time_s      FLOAT,
+                details_json      TEXT
+            )
+        """))
+
+    # Migrate legacy macro_indicators table if it predates `available_date`.
+    insp = inspect(engine)
+    if "macro_indicators" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("macro_indicators")}
+        if "available_date" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE macro_indicators ADD COLUMN available_date DATE"))
+
     init_views()
 
 

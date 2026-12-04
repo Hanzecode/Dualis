@@ -1,21 +1,25 @@
 """
 valuation.py — SQL-driven ML fair-value estimation, model selection,
-hyperparameter tuning, holdout evaluation, and SHAP explainability.
+hyperparameter tuning, holdout evaluation, training-run logging, and SHAP.
 
 Database / ML Separation:
 - Data assembly, point-in-time joins, macro YoY, target construction (`pe_ratio`,
   `log_pe`), and target filtering (`ttm_eps > 0`, `close > 0`) live in SQL
   (`common/views.sql`).
-- `train_and_evaluate()` pulls the training panel directly via SQL
-  (`SELECT * FROM v_training_dataset ORDER BY week_ending, ticker` by default,
-  or any custom SQL query passed via `training_sql`).
-- `train_and_score()` pulls the latest cross-section via SQL
-  (`SELECT * FROM v_scoring_universe ORDER BY ticker` by default).
+- `train_and_evaluate()` pulls the training panel directly via SQL, benchmarks
+  progressive feature sets across candidate models with date-grouped
+  `TimeSeriesSplit` folds, records fit/tune timings and per-fold diagnostics,
+  logs every training run to `model_training_runs`, and caches the fitted bundle.
+- `train_and_score()` scores the latest cross-section via `v_scoring_universe`.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +40,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sqlalchemy import text
 
 from common.config import MODEL_CACHE_DIR
-from common.db import engine
+from common.db import engine, init_tables
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +93,14 @@ FEATURE_SETS: dict[str, list[str]] = {
         "log_avg_dollar_volume_20d",
         "sector",
     ],
+}
+
+FEATURE_SET_DESCRIPTIONS: dict[str, str] = {
+    "A_baseline": "6m momentum + 60d volatility + sector",
+    "B_add_drawdown": "+ 60d max drawdown (downside risk)",
+    "C_add_interest_rate": "+ 10Y Treasury yield (macro discount rate)",
+    "D_add_relative_momentum": "+ 6m relative momentum vs SPY",
+    "E_add_liquidity": "+ 20d log avg dollar volume (liquidity)",
 }
 
 MODEL_CANDIDATES: dict[str, Any] = {
@@ -222,45 +234,76 @@ def make_date_folds(
     return folds
 
 
+def describe_folds(
+    development_df: pd.DataFrame,
+    folds: list[tuple[np.ndarray, np.ndarray]],
+) -> pd.DataFrame:
+    """Summarize each walk-forward fold's train/validation date bounds and row counts."""
+    rows: list[dict[str, Any]] = []
+    for idx, (train_idx, valid_idx) in enumerate(folds, start=1):
+        tr = development_df.iloc[train_idx]
+        va = development_df.iloc[valid_idx]
+        rows.append(
+            {
+                "fold": f"Fold {idx}",
+                "train_start": str(pd.Timestamp(tr["week_ending"].min()).date()),
+                "train_end": str(pd.Timestamp(tr["week_ending"].max()).date()),
+                "valid_start": str(pd.Timestamp(va["week_ending"].min()).date()),
+                "valid_end": str(pd.Timestamp(va["week_ending"].max()).date()),
+                "train_rows": int(len(tr)),
+                "valid_rows": int(len(va)),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def compare_models(
     data: pd.DataFrame,
     features: list[str],
     folds: list[tuple[np.ndarray, np.ndarray]],
 ) -> pd.DataFrame:
-    """Evaluate all candidate models across date-grouped folds using log-scale MAE."""
+    """Evaluate candidate models across date-grouped folds with MAE and fit timings."""
     results: list[dict[str, Any]] = []
     for model_name, estimator in MODEL_CANDIDATES.items():
         fold_errors: list[float] = []
+        fold_times: list[float] = []
         for train_idx, valid_idx in folds:
             train = data.iloc[train_idx]
             valid = data.iloc[valid_idx]
 
+            t0 = time.perf_counter()
             pipeline = make_model_pipeline(features, clone(estimator))
             pipeline.fit(train[features], train["log_pe"])
             predictions = pipeline.predict(valid[features])
-            fold_errors.append(mean_absolute_error(valid["log_pe"], predictions))
+            fold_times.append(time.perf_counter() - t0)
+
+            fold_errors.append(float(mean_absolute_error(valid["log_pe"], predictions)))
 
         results.append(
             {
                 "model": model_name,
                 "mean_cv_mae": float(np.mean(fold_errors)),
                 "std_cv_mae": float(np.std(fold_errors)),
+                "mean_fit_time_s": float(np.mean(fold_times)),
+                "total_fit_time_s": float(np.sum(fold_times)),
+                "fold_maes": fold_errors,
             }
         )
     return pd.DataFrame(results).sort_values("mean_cv_mae").reset_index(drop=True)
 
 
-def tune_best_model(
+def _tune_best_model_detailed(
     model_name: str,
     features: list[str],
     development_df: pd.DataFrame,
     folds: list[tuple[np.ndarray, np.ndarray]],
-) -> tuple[Pipeline, dict[str, Any], float]:
-    """Hyperparameter tune the winning model architecture with GridSearchCV."""
+) -> tuple[Pipeline, dict[str, Any], float, pd.DataFrame, float]:
+    """Tune winning model and return pipeline, params, score, grid df, and tune_time_s."""
+    t0 = time.perf_counter()
     if model_name == "Baseline":
         pipeline = make_model_pipeline(features, clone(MODEL_CANDIDATES["Baseline"]))
         pipeline.fit(development_df[features], development_df["log_pe"])
-        return pipeline, {}, float("nan")
+        return pipeline, {}, float("nan"), pd.DataFrame(), time.perf_counter() - t0
 
     if model_name == "Ridge":
         estimator = Ridge()
@@ -293,7 +336,43 @@ def tune_best_model(
         refit=True,
     )
     search.fit(development_df[features], development_df["log_pe"])
-    return search.best_estimator_, dict(search.best_params_), float(-search.best_score_)
+    tune_time_s = time.perf_counter() - t0
+
+    cv_res = pd.DataFrame(search.cv_results_)
+    tuning_rows: list[dict[str, Any]] = []
+    for _, r in cv_res.iterrows():
+        params_clean = {k.replace("model__", ""): v for k, v in r["params"].items()}
+        tuning_rows.append(
+            {
+                "params": json.dumps(params_clean, sort_keys=True),
+                "cv_mae": float(-r["mean_test_score"]),
+                "std_cv_mae": float(r["std_test_score"]),
+                "mean_fit_time_s": float(r["mean_fit_time"]),
+                "rank": int(r["rank_test_score"]),
+            }
+        )
+    tuning_df = pd.DataFrame(tuning_rows).sort_values("rank").reset_index(drop=True)
+
+    return (
+        search.best_estimator_,
+        dict(search.best_params_),
+        float(-search.best_score_),
+        tuning_df,
+        tune_time_s,
+    )
+
+
+def tune_best_model(
+    model_name: str,
+    features: list[str],
+    development_df: pd.DataFrame,
+    folds: list[tuple[np.ndarray, np.ndarray]],
+) -> tuple[Pipeline, dict[str, Any], float]:
+    """Hyperparameter tune the winning model architecture with GridSearchCV."""
+    best_est, best_params, best_score, _, _ = _tune_best_model_detailed(
+        model_name, features, development_df, folds
+    )
+    return best_est, best_params, best_score
 
 
 def evaluate_model(
@@ -349,6 +428,160 @@ def compute_permutation_importance(
     )
 
 
+def build_win_explanation(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Derive quantitative reasons explaining why the winning model beat alternatives."""
+    cv_results: pd.DataFrame = bundle["cv_results"]
+    best_exp = bundle["best_experiment"]
+    best_model = bundle["best_model_name"]
+    best_row = cv_results.iloc[0]
+    best_mae = float(best_row["mean_cv_mae"])
+
+    # 1. Gain over Baseline on the same experiment (or overall median baseline)
+    baseline_rows = cv_results[
+        (cv_results["model"] == "Baseline") & (cv_results["experiment"] == best_exp)
+    ]
+    if baseline_rows.empty:
+        baseline_rows = cv_results[cv_results["model"] == "Baseline"]
+    baseline_mae = float(baseline_rows["mean_cv_mae"].iloc[0]) if not baseline_rows.empty else np.nan
+    gain_vs_baseline_pct = (
+        ((baseline_mae - best_mae) / baseline_mae) * 100.0
+        if np.isfinite(baseline_mae) and baseline_mae > 0
+        else 0.0
+    )
+
+    # 2. Runner-up model (next best distinct model across experiments)
+    other_models = cv_results[cv_results["model"] != best_model]
+    runner_up_model = str(other_models.iloc[0]["model"]) if not other_models.empty else "N/A"
+    runner_up_mae = float(other_models.iloc[0]["mean_cv_mae"]) if not other_models.empty else np.nan
+    margin_vs_runner_up = float(runner_up_mae - best_mae) if np.isfinite(runner_up_mae) else 0.0
+
+    # 3. Feature ablation gain (A_baseline -> winning experiment for winning model)
+    model_across_exps = cv_results[cv_results["model"] == best_model].set_index("experiment")
+    ablation_gain_pct = 0.0
+    if "A_baseline" in model_across_exps.index and best_exp in model_across_exps.index:
+        exp_a_mae = float(model_across_exps.loc["A_baseline", "mean_cv_mae"])
+        if exp_a_mae > 0:
+            ablation_gain_pct = ((exp_a_mae - best_mae) / exp_a_mae) * 100.0
+
+    # 4. Tuning gain
+    tuned_cv_mae = bundle.get("best_cv_mae", best_mae)
+    tune_gain = float(best_mae - tuned_cv_mae) if np.isfinite(tuned_cv_mae) else 0.0
+
+    # 5. Top driver from permutation importance
+    imp_df: pd.DataFrame = bundle["importance_df"]
+    top_feature = str(imp_df.iloc[0]["feature"]) if not imp_df.empty else "N/A"
+    top_importance = float(imp_df.iloc[0]["importance"]) if not imp_df.empty else 0.0
+
+    return {
+        "best_model": best_model,
+        "best_experiment": best_exp,
+        "baseline_mae": baseline_mae,
+        "pre_tune_cv_mae": best_mae,
+        "tuned_cv_mae": tuned_cv_mae,
+        "gain_vs_baseline_pct": gain_vs_baseline_pct,
+        "runner_up_model": runner_up_model,
+        "runner_up_mae": runner_up_mae,
+        "margin_vs_runner_up": margin_vs_runner_up,
+        "ablation_gain_pct": ablation_gain_pct,
+        "tune_gain": tune_gain,
+        "top_feature": top_feature,
+        "top_importance": top_importance,
+    }
+
+
+def _record_training_run(bundle: dict[str, Any]) -> None:
+    """Persist a summary row of this training run into `model_training_runs`."""
+    try:
+        init_tables()
+        why = build_win_explanation(bundle)
+        tm = bundle["test_metrics"]
+        split = bundle["split_summary"]
+
+        cv_clean = bundle["cv_results"].drop(columns=["fold_maes"], errors="ignore")
+        details = {
+            "cv_results": cv_clean.to_dict(orient="records"),
+            "fold_windows": bundle["fold_windows"].to_dict(orient="records"),
+            "importance": bundle["importance_df"].to_dict(orient="records"),
+            "fold_maes_by_model": bundle["cv_results"][
+                ["experiment", "model", "fold_maes"]
+            ].to_dict(orient="records"),
+        }
+
+        params_clean = {
+            k.replace("model__", ""): v for k, v in bundle.get("best_params", {}).items()
+        }
+
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                    INSERT INTO model_training_runs (
+                        run_id, trained_at, training_sql, training_rows,
+                        dev_rows, test_rows, n_weeks, date_min, date_max,
+                        best_experiment, best_model_name, best_features_json,
+                        best_params_json, baseline_cv_mae, best_cv_mae, tuned_cv_mae,
+                        runner_up_model, runner_up_cv_mae,
+                        test_mae_log, test_rmse_log, test_r2_log,
+                        test_mae_pe, test_rmse_pe,
+                        cv_time_s, tune_time_s, total_time_s, details_json
+                    ) VALUES (
+                        :run_id, :trained_at, :training_sql, :training_rows,
+                        :dev_rows, :test_rows, :n_weeks, :date_min, :date_max,
+                        :best_experiment, :best_model_name, :best_features_json,
+                        :best_params_json, :baseline_cv_mae, :best_cv_mae, :tuned_cv_mae,
+                        :runner_up_model, :runner_up_cv_mae,
+                        :test_mae_log, :test_rmse_log, :test_r2_log,
+                        :test_mae_pe, :test_rmse_pe,
+                        :cv_time_s, :tune_time_s, :total_time_s, :details_json
+                    )
+                """),
+                {
+                    "run_id": bundle["run_id"],
+                    "trained_at": bundle["trained_at"],
+                    "training_sql": bundle["training_sql"],
+                    "training_rows": split["total_rows"],
+                    "dev_rows": split["dev_rows"],
+                    "test_rows": split["test_rows"],
+                    "n_weeks": split["total_weeks"],
+                    "date_min": split["date_min"],
+                    "date_max": split["date_max"],
+                    "best_experiment": bundle["best_experiment"],
+                    "best_model_name": bundle["best_model_name"],
+                    "best_features_json": json.dumps(bundle["best_features"]),
+                    "best_params_json": json.dumps(params_clean, sort_keys=True),
+                    "baseline_cv_mae": why["baseline_mae"],
+                    "best_cv_mae": why["pre_tune_cv_mae"],
+                    "tuned_cv_mae": why["tuned_cv_mae"],
+                    "runner_up_model": why["runner_up_model"],
+                    "runner_up_cv_mae": why["runner_up_mae"],
+                    "test_mae_log": tm["mae_log"],
+                    "test_rmse_log": tm["rmse_log"],
+                    "test_r2_log": tm["r2_log"],
+                    "test_mae_pe": tm["mae_pe"],
+                    "test_rmse_pe": tm["rmse_pe"],
+                    "cv_time_s": bundle["cv_time_s"],
+                    "tune_time_s": bundle["tune_time_s"],
+                    "total_time_s": bundle["total_time_s"],
+                    "details_json": json.dumps(details),
+                },
+            )
+    except Exception as exc:
+        logger.warning("Could not persist model_training_runs record: %s", exc)
+
+
+def load_training_runs() -> pd.DataFrame:
+    """Return historical training runs ordered newest first."""
+    try:
+        df = pd.read_sql(
+            "SELECT * FROM model_training_runs ORDER BY trained_at DESC",
+            engine,
+        )
+        if not df.empty and "trained_at" in df.columns:
+            df["trained_at"] = pd.to_datetime(df["trained_at"])
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
 def _bundle_path() -> Path:
     return Path(MODEL_CACHE_DIR) / "valuation_bundle.joblib"
 
@@ -366,14 +599,17 @@ def train_and_evaluate(
     if not force_retrain and bundle_file.exists():
         try:
             cached = joblib.load(bundle_file)
-            if cached.get("data_signature") == signature:
+            if cached.get("data_signature") == signature and "fold_windows" in cached:
                 return cached
         except Exception as exc:
             logger.warning("Failed to load cached valuation bundle (%s); retraining.", exc)
 
+    t_total_start = time.perf_counter()
     development_df, test_df = split_train_test(model_df)
     folds = make_date_folds(development_df)
+    fold_windows = describe_folds(development_df, folds)
 
+    t_cv_start = time.perf_counter()
     all_results: list[pd.DataFrame] = []
     for experiment_name, features in FEATURE_SETS.items():
         missing_cols = [col for col in features if col not in model_df.columns]
@@ -383,6 +619,7 @@ def train_and_evaluate(
         res = compare_models(development_df, features, folds)
         res["experiment"] = experiment_name
         all_results.append(res)
+    cv_time_s = time.perf_counter() - t_cv_start
 
     if not all_results:
         raise RuntimeError("No valid feature experiments could be evaluated.")
@@ -398,17 +635,36 @@ def train_and_evaluate(
     best_model_name = str(best_row["model"])
     best_features = list(FEATURE_SETS[best_experiment])
 
-    best_pipeline, best_params, best_cv_mae = tune_best_model(
+    best_pipeline, best_params, best_cv_mae, tuning_df, tune_time_s = _tune_best_model_detailed(
         best_model_name,
         best_features,
         development_df,
         folds,
     )
-    test_metrics, _ = evaluate_model(best_pipeline, test_df, best_features)
+    test_metrics, test_comparison_df = evaluate_model(best_pipeline, test_df, best_features)
     importance_df = compute_permutation_importance(best_pipeline, test_df, best_features)
     bg_sample = development_df[best_features].tail(min(200, len(development_df))).copy()
+    total_time_s = time.perf_counter() - t_total_start
+
+    split_summary = {
+        "total_rows": int(len(model_df)),
+        "total_weeks": int(model_df["week_ending"].nunique()),
+        "n_tickers": int(model_df["ticker"].nunique()),
+        "date_min": str(pd.Timestamp(model_df["week_ending"].min()).date()),
+        "date_max": str(pd.Timestamp(model_df["week_ending"].max()).date()),
+        "dev_rows": int(len(development_df)),
+        "dev_weeks": int(development_df["week_ending"].nunique()),
+        "test_rows": int(len(test_df)),
+        "test_weeks": int(test_df["week_ending"].nunique()),
+        "test_start_date": str(pd.Timestamp(test_df["week_ending"].min()).date()),
+        "pe_median": float(model_df["pe_ratio"].median()),
+        "pe_p95": float(model_df["pe_ratio"].quantile(0.95)),
+        "pe_max": float(model_df["pe_ratio"].max()),
+    }
 
     bundle: dict[str, Any] = {
+        "run_id": uuid.uuid4().hex[:10],
+        "trained_at": datetime.now(timezone.utc).replace(tzinfo=None),
         "pipeline": best_pipeline,
         "best_experiment": best_experiment,
         "best_model_name": best_model_name,
@@ -416,21 +672,30 @@ def train_and_evaluate(
         "best_params": best_params,
         "best_cv_mae": best_cv_mae,
         "cv_results": cv_results,
+        "tuning_df": tuning_df,
+        "fold_windows": fold_windows,
+        "split_summary": split_summary,
         "test_metrics": test_metrics,
+        "test_comparison_df": test_comparison_df,
         "importance_df": importance_df,
         "background_df": bg_sample,
+        "cv_time_s": float(cv_time_s),
+        "tune_time_s": float(tune_time_s),
+        "total_time_s": float(total_time_s),
         "data_signature": signature,
         "training_sql": sql,
     }
 
     bundle_file.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, bundle_file)
+    _record_training_run(bundle)
     logger.info(
-        "Trained valuation model from SQL: %s (%s), CV MAE=%.4f, Test Log MAE=%.4f",
+        "Trained valuation model from SQL: %s (%s), CV MAE=%.4f, Test Log MAE=%.4f (%.2fs)",
         best_model_name,
         best_experiment,
         best_cv_mae,
         test_metrics["mae_log"],
+        total_time_s,
     )
     return bundle
 

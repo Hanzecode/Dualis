@@ -11,6 +11,6 @@ output "ssh_command" {
 }
 
 output "dashboard_url" {
-  description = "Once Ansible has deployed the stack, the dashboard API is reachable here (from allowed_cidr only)."
-  value       = "http://${aws_instance.this.public_ip}:8000/api/snapshot"
+  description = "Once Ansible has deployed the stack, the dashboard is reachable here (from allowed_cidr only)."
+  value       = "http://${aws_instance.this.public_ip}"
 }

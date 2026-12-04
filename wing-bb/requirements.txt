@@ -21,6 +21,7 @@ streamlit>=1.30       # the analyst web app
 # ── Data sources ───────────────────────────────────────────────────
 yfinance>=0.2         # free price history
 fredapi>=0.5          # FRED macro data (needs free FRED_API_KEY env var)
+requests>=2.31        # SEC EDGAR Company Facts API client
 
 # ── .env file loading — common/config.py reads FRED_API_KEY/DATABASE_URL from .env ──
 python-dotenv>=1.0.1

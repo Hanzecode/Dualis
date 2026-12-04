@@ -1,10 +1,11 @@
 """
-4_valuation_model.py — the ML fair-value estimate, with SHAP receipts.
+4_valuation_model.py — the ML fair-value estimate, with CV metrics & SHAP receipts.
 
-WHAT THE ANALYST SEES: every stock ranked by 'upside' (how far the
-model thinks it is from fair value), and for any chosen stock, a
-breakdown of WHICH fundamentals drove the model's estimate — the
-explainability that makes the number trustworthy.
+WHAT THE ANALYST SEES:
+- Winning model & feature experiment from date-grouped TimeSeriesSplit CV
+- Holdout test performance (log-P/E and original P/E scale)
+- Every stock ranked by 'upside' vs. model fair P/E
+- Per-stock SHAP feature breakdown + global permutation importance
 """
 
 import sys
@@ -13,20 +14,44 @@ sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 import streamlit as st
 
-from analytics.valuation import train_and_score, shap_explanation
+from analytics.valuation import (
+    shap_explanation,
+    train_and_evaluate,
+    train_and_score,
+)
 
 st.title("Valuation model")
 
-# ── @st.cache_resource vs @st.cache_data ───────────────────────────
-# cache_data    → for DATA (DataFrames, lists). Stored by value.
-# cache_resource→ for heavyweight OBJECTS like trained models or DB
-#                 connections that shouldn't be copied — stored once
-#                 and shared. A trained model is exactly that.
+
 @st.cache_resource
 def get_model():
-    return train_and_score()      # returns (scored_dataframe, model)
+    bundle = train_and_evaluate()
+    scored, model = train_and_score()
+    return bundle, scored, model
 
-scored, model = get_model()
+
+bundle, scored, model = get_model()
+
+# ── Model selection & holdout summary ──────────────────────────────
+st.subheader("Model selection & holdout evaluation")
+m1, m2, m3, m4 = st.columns(4)
+test_metrics = bundle["test_metrics"]
+with m1:
+    st.metric("Winning model", bundle["best_model_name"])
+with m2:
+    st.metric("Feature set", bundle["best_experiment"])
+with m3:
+    st.metric("Test Log MAE", f"{test_metrics['mae_log']:.4f}")
+with m4:
+    st.metric("Test P/E MAE", f"{test_metrics['mae_pe']:.2f}")
+
+st.caption(
+    f"Selected features: {', '.join(bundle['best_features'])} | "
+    f"CV MAE (log P/E): {bundle['best_cv_mae']:.4f} | "
+    f"Holdout Log RMSE: {test_metrics['rmse_log']:.4f}, Log R²: {test_metrics['r2_log']:.4f}"
+)
+
+st.divider()
 
 # ── The ranking table ──────────────────────────────────────────────
 st.subheader("Upside vs model fair value")
@@ -37,37 +62,41 @@ st.dataframe(
             "fair_pe":  "{:.1f}",
             "upside":   "{:+.1%}",
         })
-        # Green bar for positive upside, red for negative — a quick
-        # visual scan of where the opportunities might be.
         .bar(subset=["upside"], align="zero", color=["#c33", "#2a7"]),
     use_container_width=True,
 )
 
 st.caption(
     "upside = fair_pe / actual_pe − 1. Positive means the stock trades "
-    "BELOW what its fundamentals justify according to the model. "
-    "A model view, not investment advice — the next panel shows WHY."
+    "BELOW what its fundamentals/market regime justify according to the model."
 )
 
 st.divider()
 
 # ── SHAP: explain one stock ────────────────────────────────────────
 st.subheader("Why? — SHAP breakdown for one stock")
-
-# selectbox = dropdown. Returns the chosen ticker string.
 ticker = st.selectbox("Pick a stock", scored["ticker"].tolist())
 
 try:
     shap_df = shap_explanation(model, scored, ticker)
-
-    # Horizontal-ish bar chart of each feature's push on the estimate.
     st.bar_chart(shap_df.set_index("feature")["shap_value"])
-
     st.caption(
-        "Positive bars pushed this stock's fair P/E ABOVE the average "
-        "stock's; negative bars pulled it below. The model's reasoning, "
-        "itemised — this is what makes an analyst trust (or challenge) it."
+        "Positive bars pushed this stock's log fair P/E ABOVE the average "
+        "stock's; negative bars pulled it below."
     )
 except ImportError:
-    # shap is an optional dependency; degrade gracefully if missing.
     st.info("Install the 'shap' package to see per-stock explanations: pip install shap")
+
+# ── Diagnostics expander (CV grid & permutation importance) ────────
+with st.expander("Cross-validation comparison & permutation importance"):
+    col_cv, col_imp = st.columns(2)
+    with col_cv:
+        st.markdown("**Walk-forward CV results (log P/E MAE)**")
+        st.dataframe(
+            bundle["cv_results"][["experiment", "model", "mean_cv_mae", "std_cv_mae"]]
+            .style.format({"mean_cv_mae": "{:.4f}", "std_cv_mae": "{:.4f}"}),
+            use_container_width=True,
+        )
+    with col_imp:
+        st.markdown("**Holdout permutation importance**")
+        st.bar_chart(bundle["importance_df"].set_index("feature")["importance"])

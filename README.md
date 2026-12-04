@@ -27,7 +27,7 @@ There are two service boundaries, and they use different transports on purpose:
 
 The two wings:
 
-- **Wing B (Python analytics)** — data ingestion (yfinance prices and fundamentals, FRED macro), a gradient-boosted valuation model, and a Streamlit app that includes a human-analyst signal publisher. Its only output to Wing A is trading signals in a strict JSON contract.
+- **Wing B (Python analytics + SQL views)** — point-in-time data ingestion (yfinance OHLCV + `SPY` benchmark, SEC EDGAR Company Facts XBRL filings, and FRED/ALFRED macro vintages), SQL views (`common/views.sql`) that assemble the training and scoring panels directly in the database, a walk-forward tuned valuation model (`analytics/valuation.py`), and a Streamlit app with a human-analyst signal publisher. Its only output to Wing A is trading signals in a strict JSON contract.
 - **Wing A (Python + C++ execution)** — ingests signals, sizes them into orders, runs them through a pre-trade risk gate, and hands them to a C++ matching engine. Portfolio logic stays in Python for iteration speed; matching and the second risk gate are C++.
 
 Wing A can be exercised without a live model by hand-writing signal files into the signal directory.
@@ -37,7 +37,7 @@ Wing A can be exercised without a live model by hand-writing signal files into t
 | Real | Simulated |
 |---|---|
 | Live bid/ask quotes from Alpaca's market-data WebSocket | Fills, positions, and cash |
-| Real price/fundamental/macro data (yfinance, FRED) feeding a real model | The account: a $50,000 in-memory cash ledger (`STARTING_CASH_USD`) |
+| Real price, SEC EDGAR filing, and FRED/ALFRED macro data feeding a point-in-time ML model | The account: a $50,000 in-memory cash ledger (`STARTING_CASH_USD`) |
 | The order book, matching, and risk logic | The counterparty: there is none |
 
 Alpaca is used **only as a quote feed** — no order is ever sent to Alpaca, and your Alpaca account balance is never read, so a $0 account works. Orders go to the local C++ engine.
@@ -51,13 +51,14 @@ The diagram traces one signal — `{"symbol":"AAPL","signal":0.8,"confidence":0.
 ```mermaid
 graph TD
     subgraph WingB["WING B — Analytics & Signal Generation"]
-        ETL["run_etl.py → etl/pipeline.py<br/>yfinance + FRED → SQLite"]
-        SCORE["run_score.py → scoring/scorer.py<br/>GradientBoostingRegressor → alpha score<br/>(looped, ~every 30s)"]
+        ETL["run_etl.py → etl/pipeline.py<br/>yfinance + SEC EDGAR + FRED/ALFRED → Domain Tables"]
+        SQL["common/views.sql<br/>v_weekly_pit_panel → v_training_dataset / v_scoring_universe"]
+        SCORE["run_score.py → scoring/scorer.py<br/>SQL-driven valuation model → alpha score<br/>(looped, ~every 30s)"]
         ANALYST["dashboard/pages/5_signal_publisher.py<br/>human analyst UI (Streamlit)"]
-        DB[("SQLite: analyst_signals<br/>audit trail")]
+        DB[("SQLite / Postgres<br/>domain tables + analyst_signals")]
         WRITER["common/signal_writer.py<br/>validate + serialize to contract"]
 
-        ETL --> SCORE
+        ETL --> DB --> SQL --> SCORE
         SCORE --> WRITER
         ANALYST --> DB
         ANALYST --> WRITER
@@ -131,19 +132,25 @@ graph TD
 
 Wing B owns data processing and modeling. It blends **systematic, ML-driven signals** with **discretionary, human-driven signals** through the same publication path, so Wing A never needs to know which kind it is consuming — both arrive as the same `AlphaSignal` JSON.
 
-### 1. Data pipeline
+### 1. Data pipeline & SQL point-in-time layer
 
-`run_etl.py` → `etl/pipeline.py` pulls prices and fundamentals from **yfinance** and macro series from **FRED** (requires a free `FRED_API_KEY` in `wing-bb/.env`), transforms them with Polars, and loads them into SQLite (`wing_b_local.db`; set `DATABASE_URL` to use Postgres). The universe is 16 stocks across four sectors.
+`run_etl.py` → `etl/pipeline.py` pulls three independent, point-in-time data sources across 16 stocks in four sectors (plus `SPY` as benchmark):
 
-If a live fetch fails, the pipeline **raises** rather than substituting fake data. The old fake-data fallback still exists but is opt-in: set `ALLOW_SYNTHETIC_DATA=true` for a deliberate offline/demo run. (Fundamentals that Yahoo omits for individual fields are filled per-field and flagged in a `data_source` column.)
+- **Prices (`yfinance`)** — 10 years of daily OHLCV and corporate actions (`auto_adjust=False`, `SPY` included) cleaned with Polars (`sector_prices`) and enriched with rolling momentum, volatility, 60-day max drawdown, dollar-volume liquidity, 14-day ATR, 252-day beta, and 6-month relative momentum (`weekly_market`).
+- **Fundamentals (SEC EDGAR Company Facts)** — quarterly US-GAAP revenue, net income, diluted EPS, and total assets (`sec_fundamentals`) with Q4 derived from annual 10-K minus Q1–Q3, gap-safe rolling TTM calculations, local JSON caching, and `available_date = filed + 1 day` to prevent lookahead bias.
+- **Macro (FRED / ALFRED)** — `DGS10` and `VIXCLS` made available the next business day, and `CPIAUCSL` and `UNRATE` pulled at their **first-release vintage dates** (`get_series_all_releases`) into `macro_indicators` (requires `FRED_API_KEY` in `wing-bb/.env`).
 
-### 2. ML-driven alpha generation
+Rather than hardcoding joins and filters in Python, the ETL loads these clean domain tables into SQLite (`wing_b_local.db`; set `DATABASE_URL` for PostgreSQL) and leaves dataset assembly to **SQL views** in `wing-bb/common/views.sql` (`v_macro_factors` → `v_weekly_pit_panel` → `v_training_dataset`, `v_scoring_universe`, and the `sector_fundamentals` view). The SQL layer performs the point-in-time backward as-of joins (`sec.available_date <= as_of_date`, `macro.available_date < as_of_date`), CPI YoY calculation, `pe_ratio = close / ttm_eps`, and `log_pe` target filtering — so data rules, exclusions, or feature filters can be modified directly in SQL without rewriting Python ETL code.
 
-`scoring/scorer.py` and `analytics/valuation.py` implement the systematic model:
+If live fetching fails, `fetch_prices` and `fetch_sec_quarterly_fundamentals` **raise** rather than silently substituting fake data. Set `ALLOW_SYNTHETIC_DATA=true` to opt into synthetic data for offline/demo runs.
 
-- **Model** — a scikit-learn `GradientBoostingRegressor` (200 trees, `max_depth=2`, `learning_rate=0.05`) trained to predict a "fair" P/E from `rev_growth`, `margin`, `momentum_6m` and `volatility`. The actual P/E is deliberately excluded from the features to avoid target leakage. Shallow trees are chosen because the universe is small and deeper trees would overfit. SHAP values explain individual predictions in the Streamlit valuation page.
-- **Signal construction** — the gap between predicted fair P/E and actual P/E ("upside") is cross-sectionally ranked across the universe and mapped into `[-1.0, +1.0]`. Ranking keeps magnitudes comparable across stocks and stops one noisy valuation gap from dominating sizing.
-- **Output** — every scored symbol goes through `common/signal_writer.py`, the single choke point all signals — model or human — pass before reaching Wing A.
+### 2. SQL-driven ML alpha generation
+
+`scoring/scorer.py` and `analytics/valuation.py` pull training and scoring data directly via SQL (`SELECT * FROM v_training_dataset ORDER BY week_ending, ticker` and `SELECT * FROM v_scoring_universe ORDER BY ticker`, with optional custom `training_sql` / `scoring_sql` overrides):
+
+- **Walk-forward model selection & tuning** — models `log_pe` (handling extreme right-skew in P/E ratios, converting back via `exp`) inside a leak-free `ColumnTransformer` + `Pipeline` (median imputation, standard scaling, one-hot `sector`). Evaluates five progressive feature sets (`A_baseline` to `E_add_liquidity`) across four candidates (`Baseline`, `Ridge`, `Random Forest`, `Gradient Boosting`) using date-grouped `TimeSeriesSplit` folds, tunes the winning architecture via `GridSearchCV` (`neg_mean_absolute_error`), and validates on a chronological 20% holdout split.
+- **Caching & explainability** — caches the fitted bundle (`MODEL_CACHE_DIR`, keyed by `(sql, row_count, max_week_ending)` so SQL or data edits invalidate automatically), and surfaces holdout metrics, CV results, permutation importance, and per-stock SHAP explanations in `dashboard/pages/4_valuation_model.py`.
+- **Signal construction** — ranks each ticker's predicted `upside = fair_pe / pe_ratio - 1` cross-sectionally across the universe and maps ranks into `[-1.0, +1.0]`, routing every signal through `common/signal_writer.py`.
 
 ### 3. Human-in-the-loop: the analyst signal bridge
 
@@ -291,7 +298,7 @@ Create two `.env` files (both git-ignored):
 - `wing-a/.env` — `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` (market-data feed only)
 - `wing-bb/.env` — `FRED_API_KEY` (free at fred.stlouisfed.org)
 
-Optional overrides: `STARTING_CASH_USD`, `DATABASE_URL`, `ALLOW_SYNTHETIC_DATA`.
+Optional overrides: `STARTING_CASH_USD`, `DATABASE_URL`, `ALLOW_SYNTHETIC_DATA`, `SEC_USER_AGENT`, `HISTORY_PERIOD`.
 
 The C++ engine needs libzmq, cppzmq, nlohmann-json and the PostgreSQL client libraries (`brew install zeromq cppzmq nlohmann-json`), plus a C++20 compiler.
 
@@ -340,6 +347,7 @@ streamlit run wing-bb/dashboard/app.py
 - **Defence in depth on risk.** Two gates in two languages rather than one, so the last check doesn't rely on every upstream caller behaving.
 - **Inverse-volatility sizing instead of `signal × constant`.** The intent is that each idea contributes comparable *risk*, not comparable share count (see the volatility-estimate caveat below).
 - **TWAP slicing gated by a size threshold.** Small orders go out as a single order with no added latency; only orders above 500 shares are sliced.
+- **SQL-first separation between domain storage and ML training.** Wing B's Python ETL stores normalized domain tables (`weekly_market`, `sec_fundamentals`, `macro_indicators`), while `common/views.sql` owns the point-in-time joins, target calculation (`pe_ratio`, `log_pe`), and filtering. `analytics/valuation.py` queries `v_training_dataset` and `v_scoring_universe` directly via SQL, making dataset tweaks and slicing pure SQL changes rather than Python ETL rewrites.
 - **Fail loudly instead of faking data.** Fetch failures raise, the dashboard shows an error banner instead of mock numbers, and unimplemented metrics display "—".
 
 ## Known Limitations

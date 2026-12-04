@@ -106,14 +106,23 @@
         dest: "{{ app_dir }}/wing-bb/.env"
         mode: "0600"
 
+    # docker compose reads .env from the project directory, so this makes the
+    # frontend publish on port 80 every time the stack is (re)started, not just
+    # on this run. (docker-compose.yml defaults to 3000 for local use.)
+    - name: Serve the dashboard on port 80
+      ansible.builtin.copy:
+        content: "FRONTEND_PORT=80\n"
+        dest: "{{ app_dir }}/.env"
+        mode: "0644"
+
     - name: Build and start the full stack
       ansible.builtin.command:
         cmd: docker compose up -d --build
         chdir: "{{ app_dir }}"
 
-    - name: Confirm the dashboard API is answering
+    - name: Confirm the dashboard and its API are answering (through nginx)
       ansible.builtin.uri:
-        url: http://localhost:8000/api/snapshot
+        url: http://localhost/api/snapshot
         status_code: 200
       register: health
       retries: 10

@@ -28,7 +28,7 @@ resource "aws_key_pair" "this" {
   public_key = file(var.public_key_path)
 }
 
-# ── Firewall: only SSH and the dashboard API, only from allowed_cidr ───────
+# ── Firewall: only SSH and the dashboard, only from allowed_cidr ───────────
 # ZMQ (5556/5557) and TimescaleDB (5434) are deliberately NOT opened here —
 # they only need to be reachable inside the VM's own Docker network, the
 # same "don't expose more than the job needs" principle as everything else
@@ -45,10 +45,12 @@ resource "aws_security_group" "this" {
     cidr_blocks = [var.allowed_cidr]
   }
 
+  # The dashboard (nginx, port 80 on the VM). nginx forwards /api/* to Wing A
+  # internally, so the API's own port 8000 no longer needs to be public.
   ingress {
-    description = "Dashboard API"
-    from_port   = 8000
-    to_port     = 8000
+    description = "Dashboard (HTTP)"
+    from_port   = 80
+    to_port     = 80
     protocol    = "tcp"
     cidr_blocks = [var.allowed_cidr]
   }

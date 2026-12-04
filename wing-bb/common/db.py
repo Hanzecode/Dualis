@@ -1,98 +1,173 @@
 """
-db.py — the shared database layer.
+db.py — the shared database layer and SQL-first serving interface.
 
-This is the SINGLE most important file for understanding how
-Wing B connects to Wing A: both wings read and write the SAME
-database. The 'analyst_signals' table defined here is the bridge —
-Wing B writes analyst trade ideas into it, and Wing A's alpha
-model reads them out.
+Base domain tables are populated by ETL:
+  - sector_prices     (daily cleaned equity prices for dashboard)
+  - weekly_market     (weekly market, liquidity, drawdown, ATR & beta features)
+  - sec_fundamentals  (quarterly SEC Company Facts with point-in-time available_date)
+  - macro_indicators  (FRED / ALFRED series with first-release available_date)
+  - analyst_signals   (human trade ideas shared with Wing A)
+
+SQL transformation & serving views (defined in common/views.sql):
+  - v_macro_factors
+  - v_weekly_pit_panel
+  - v_training_dataset
+  - v_scoring_universe
+  - sector_fundamentals
 """
 
-# SQLAlchemy is Python's standard database toolkit. It lets the same
-# code talk to SQLite (local dev) and PostgreSQL (production).
-from sqlalchemy import (
-    create_engine,   # opens a connection pool to the database
-    text,            # lets us run raw SQL strings safely
-)
+from pathlib import Path
 
-# Import our central settings so the DB location lives in one place.
+from sqlalchemy import create_engine, inspect, text
+
 from common.config import DATABASE_URL
 
-# ── The engine ─────────────────────────────────────────────────────
-# An "engine" manages a pool of database connections. You create it
-# ONCE when the program starts, then borrow connections from it.
-# (Opening a fresh connection per query is slow — pooling reuses them.)
-#
-# future=True opts into SQLAlchemy's modern 2.0-style API.
 engine = create_engine(DATABASE_URL, future=True)
+VIEWS_SQL_PATH = Path(__file__).resolve().with_name("views.sql")
 
 
 def init_tables() -> None:
-    """Create every table Wing B needs, if they don't already exist.
-
-    'IF NOT EXISTS' makes this safe to run repeatedly — the second
-    run simply does nothing. This property is called IDEMPOTENCE and
-    it's the same idea your Ansible playbooks rely on.
-    """
-    # engine.begin() opens a connection AND a transaction.
-    # The 'with' block guarantees: commit on success, rollback on
-    # error, and the connection is always returned to the pool.
-    # (This is the context-manager pattern from your study guide.)
+    """Create base domain tables if they do not exist, then refresh SQL views."""
     with engine.begin() as conn:
-
-        # Table 1: cleaned daily prices, written by the ETL pipeline.
+        # Table 1: cleaned daily prices, written by the Polars ETL step.
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS sector_prices (
-                trade_date  DATE,            -- which day this row is for
-                ticker      VARCHAR(10),     -- stock symbol, e.g. 'AAPL'
-                sector      VARCHAR(30),     -- which sector it belongs to
-                close       FLOAT,           -- closing price that day
-                volume      BIGINT,          -- shares traded that day
-                daily_ret   FLOAT,           -- % change vs previous close
-                PRIMARY KEY (trade_date, ticker)  -- one row per stock per day
+                trade_date  DATE,
+                ticker      VARCHAR(10),
+                sector      VARCHAR(30),
+                close       FLOAT,
+                volume      BIGINT,
+                daily_ret   FLOAT,
+                PRIMARY KEY (trade_date, ticker)
             )
         """))
 
-        # Table 2: per-stock fundamentals snapshot for the screener
-        # and the valuation model.
+        # Table 2: weekly equity market behaviour features (input to PIT SQL joins).
         conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS sector_fundamentals (
-                ticker        VARCHAR(10) PRIMARY KEY,
-                sector        VARCHAR(30),
-                pe_ratio      FLOAT,   -- price / earnings: how expensive
-                rev_growth    FLOAT,   -- revenue growth, year over year
-                margin        FLOAT,   -- profit margin (profit / revenue)
-                momentum_6m   FLOAT,   -- 6-month price return
-                volatility    FLOAT    -- std-dev of daily returns (risk)
+            CREATE TABLE IF NOT EXISTS weekly_market (
+                as_of_date                DATE,
+                week_ending               DATE,
+                ticker                    VARCHAR(10),
+                sector                    VARCHAR(30),
+                open                      FLOAT,
+                high                      FLOAT,
+                low                       FLOAT,
+                close                     FLOAT,
+                adj_close                 FLOAT,
+                volume                    BIGINT,
+                dividends                 FLOAT,
+                stock_splits              FLOAT,
+                daily_return              FLOAT,
+                momentum_1m               FLOAT,
+                momentum_3m               FLOAT,
+                momentum_6m               FLOAT,
+                momentum_12m              FLOAT,
+                volatility_20d            FLOAT,
+                volatility_60d            FLOAT,
+                max_drawdown_60d          FLOAT,
+                log_avg_dollar_volume_20d FLOAT,
+                volume_ratio_20d          FLOAT,
+                atr_pct_14d               FLOAT,
+                beta_252d                 FLOAT,
+                relative_momentum_6m      FLOAT,
+                PRIMARY KEY (week_ending, ticker)
             )
         """))
 
-        # Table 4: macroeconomic indicators from FRED.
-        # Long format — one row per (date, series). The dashboard's
-        # macro panel reads the latest value of each series.
+        # Table 3: SEC quarterly point-in-time fundamentals.
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS sec_fundamentals (
+                ticker              VARCHAR(10),
+                sector              VARCHAR(30),
+                period_end          DATE,
+                available_date      DATE,
+                availability_method VARCHAR(64),
+                net_income_q        FLOAT,
+                diluted_eps_q       FLOAT,
+                total_assets        FLOAT,
+                rev_growth          FLOAT,
+                margin              FLOAT,
+                ttm_eps             FLOAT,
+                PRIMARY KEY (ticker, period_end)
+            )
+        """))
+
+        # Table 4: macroeconomic indicators from FRED / ALFRED.
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS macro_indicators (
-                obs_date    DATE,            -- observation date
-                series_id   VARCHAR(20),     -- FRED series code, e.g. 'DGS10'
-                series_name VARCHAR(60),     -- human-readable label
-                value       FLOAT,           -- the reading on that date
+                obs_date       DATE,
+                available_date DATE,
+                series_id      VARCHAR(20),
+                series_name    VARCHAR(60),
+                value          FLOAT,
                 PRIMARY KEY (obs_date, series_id)
             )
         """))
 
-        # Table 3: THE BRIDGE TO WING A.
-        # When an analyst publishes an idea from Streamlit, one row
-        # lands here. Wing A's alpha model SELECTs from this table on
-        # every signal-compute cycle and blends the analyst view into
-        # its systematic score (the 'quantamental' loop).
+        # Table 5: THE BRIDGE TO WING A.
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS analyst_signals (
-                id          INTEGER PRIMARY KEY,  -- auto row id
-                created_at  TIMESTAMP,            -- when it was published
-                ticker      VARCHAR(10),          -- which stock
-                direction   VARCHAR(5),           -- 'long' or 'short'
-                conviction  INTEGER,              -- 1 (weak) to 5 (strong)
-                thesis      TEXT,                 -- the analyst's reasoning
-                expires_at  TIMESTAMP             -- ignore after this date
+                id          INTEGER PRIMARY KEY,
+                created_at  TIMESTAMP,
+                ticker      VARCHAR(10),
+                direction   VARCHAR(5),
+                conviction  INTEGER,
+                thesis      TEXT,
+                expires_at  TIMESTAMP
             )
         """))
+
+    init_views()
+
+
+def ensure_indexes() -> None:
+    """Create indexes used by point-in-time SQL views (idempotent)."""
+    ddl = [
+        "CREATE INDEX IF NOT EXISTS idx_wm_date_ticker ON weekly_market (as_of_date, ticker)",
+        "CREATE INDEX IF NOT EXISTS idx_wm_ticker_week ON weekly_market (ticker, week_ending)",
+        "CREATE INDEX IF NOT EXISTS idx_sec_ticker_avail ON sec_fundamentals (ticker, available_date)",
+        "CREATE INDEX IF NOT EXISTS idx_macro_sid_avail ON macro_indicators (series_id, available_date)",
+    ]
+    with engine.begin() as conn:
+        for stmt in ddl:
+            conn.execute(text(stmt))
+
+
+def drop_views() -> None:
+    """Drop managed SQL views before replacing base tables (PostgreSQL safe)."""
+    with engine.begin() as conn:
+        for view in (
+            "sector_fundamentals",
+            "v_scoring_universe",
+            "v_training_dataset",
+            "v_weekly_pit_panel",
+            "v_macro_factors",
+        ):
+            conn.execute(text(f"DROP VIEW IF EXISTS {view}"))
+
+
+def init_views() -> None:
+    """Apply SQL view definitions from common/views.sql and ensure indexes."""
+    # If upgrading an existing DB where sector_fundamentals was a legacy TABLE,
+    # drop the table so the sector_fundamentals VIEW can replace it cleanly.
+    insp = inspect(engine)
+    if "sector_fundamentals" in insp.get_table_names():
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS sector_fundamentals"))
+
+    # Drop unused legacy weekly_features table if present from earlier iterations.
+    if "weekly_features" in insp.get_table_names():
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS weekly_features"))
+
+    ensure_indexes()
+
+    sql_text = VIEWS_SQL_PATH.read_text(encoding="utf-8")
+    statements = [
+        s.strip()
+        for s in sql_text.split(";")
+        if any(line.strip() and not line.strip().startswith("--") for line in s.splitlines())
+    ]
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))

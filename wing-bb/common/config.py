@@ -76,11 +76,26 @@ SECTOR_UNIVERSE = {
 }
 
 # ── How much history to fetch ─────────────────────────────────────
-# 2 years of daily prices is enough to estimate factors and train
-# the valuation model, while staying fast to download.
-HISTORY_PERIOD = "2y"
+# 10 years of daily prices supports 252-day rolling market features
+# (12m momentum, 252d beta) and multi-year walk-forward validation.
+HISTORY_PERIOD = os.getenv("HISTORY_PERIOD", "10y")
+
+# Benchmark index used for beta_252d and relative_momentum_6m.
+BENCHMARK_TICKER = os.getenv("BENCHMARK_TICKER", "SPY")
 
 # ── Where the ETL pipeline writes its output ──────────────────────
 # Parquet is a fast, compressed, columnar file format — the standard
 # for analytics data. Polars reads and writes it natively.
 DATA_DIR = os.getenv("DATA_DIR", "data")
+
+# ── SEC EDGAR Company Facts ───────────────────────────────────────
+SEC_USER_AGENT = os.getenv(
+    "SEC_USER_AGENT",
+    "ValuationMLProject - hiephoang97864@gmail.com",
+)
+SEC_CACHE_DIR = os.getenv("SEC_CACHE_DIR", str(Path(DATA_DIR) / "cache" / "sec"))
+
+# ── Point-in-time panel window & model artifact cache ─────────────
+WARMUP_START = os.getenv("WARMUP_START", "2014-01-01")
+PANEL_START = os.getenv("PANEL_START", "2016-01-01")
+MODEL_CACHE_DIR = os.getenv("MODEL_CACHE_DIR", str(Path(DATA_DIR) / "models"))

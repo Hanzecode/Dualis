@@ -9,12 +9,14 @@ Database / ML Separation:
 - `train_and_evaluate()` pulls the training panel directly via SQL, benchmarks
   progressive feature sets across candidate models with date-grouped
   `TimeSeriesSplit` folds, records fit/tune timings and per-fold diagnostics,
-  logs every training run to `model_training_runs`, and caches the fitted bundle.
+  logs run metadata and normalized child records to the 3NF model-run tables,
+  and caches the fitted bundle.
 - `train_and_score()` scores the latest cross-section via `v_scoring_universe`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -131,13 +133,14 @@ def load_sql_dataset(sql: str) -> pd.DataFrame:
             "SQL query returned 0 rows. Run `python run_etl.py` first or verify your SQL filter."
         )
     if "week_ending" in df.columns:
-        df["week_ending"] = pd.to_datetime(df["week_ending"])
+        df["week_ending"] = pd.to_datetime(df["week_ending"], errors="coerce")
     if "as_of_date" in df.columns:
-        df["as_of_date"] = pd.to_datetime(df["as_of_date"])
+        df["as_of_date"] = pd.to_datetime(df["as_of_date"], errors="coerce")
     df = df.replace([np.inf, -np.inf], np.nan)
     if "log_pe" not in df.columns and "pe_ratio" in df.columns:
-        df = df[df["pe_ratio"] > 0].copy()
-        df["log_pe"] = np.log(df["pe_ratio"])
+        positive_pe = pd.to_numeric(df["pe_ratio"], errors="coerce") > 0
+        df = df.loc[positive_pe].copy()
+        df["log_pe"] = np.log(pd.to_numeric(df["pe_ratio"], errors="coerce"))
     return df
 
 
@@ -208,15 +211,23 @@ def make_date_folds(
     n_splits: int = 5,
     validation_weeks: int = 26,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Date-grouped TimeSeriesSplit folds so all stocks in a week stay together."""
-    dates = np.sort(data["week_ending"].unique())
-    n_dates = len(dates)
+    """Create chronological folds while keeping every stock-week together."""
+    if "week_ending" not in data.columns:
+        raise ValueError("Training data must contain a week_ending column.")
 
-    effective_val_weeks = validation_weeks
-    effective_splits = n_splits
-    if n_dates <= effective_splits * effective_val_weeks + 1:
-        effective_splits = min(n_splits, max(2, n_dates // 4))
-        effective_val_weeks = max(2, (n_dates - 2) // (effective_splits + 1))
+    dates = np.sort(pd.to_datetime(data["week_ending"]).dropna().unique())
+    n_dates = len(dates)
+    if n_dates < 3:
+        raise ValueError(
+            f"Need at least 3 distinct development weeks for time-series CV; found {n_dates}."
+        )
+
+    # TimeSeriesSplit requires n_splits * test_size < n_samples. Keep at least
+    # one initial training date and use smaller folds for shorter histories.
+    effective_splits = min(n_splits, max(2, n_dates // 4), n_dates - 1)
+    effective_splits = max(2, effective_splits)
+    max_validation = max(1, (n_dates - 2) // (effective_splits + 1))
+    effective_val_weeks = min(validation_weeks, max_validation)
 
     splitter = TimeSeriesSplit(
         n_splits=effective_splits,
@@ -224,13 +235,21 @@ def make_date_folds(
     )
 
     folds: list[tuple[np.ndarray, np.ndarray]] = []
-    week_series = data["week_ending"]
+    week_series = pd.to_datetime(data["week_ending"])
     for train_positions, valid_positions in splitter.split(dates):
         train_dates = dates[train_positions]
         valid_dates = dates[valid_positions]
         train_rows = np.flatnonzero(week_series.isin(train_dates).to_numpy())
         valid_rows = np.flatnonzero(week_series.isin(valid_dates).to_numpy())
+        if len(train_rows) == 0 or len(valid_rows) == 0:
+            continue
         folds.append((train_rows, valid_rows))
+
+    if len(folds) < 2:
+        raise ValueError(
+            "Could not create at least two valid date-grouped CV folds. "
+            "Add more historical weeks or reduce the requested split count."
+        )
     return folds
 
 
@@ -489,83 +508,266 @@ def build_win_explanation(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _json_safe(value: Any) -> Any:
+    """Convert NumPy/pandas values into JSON-safe Python values."""
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return value.isoformat()
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
+
+
+def _value_for_child_table(value: Any) -> tuple[str | None, str]:
+    """Encode a model parameter/detail value and retain its original type."""
+    safe = _json_safe(value)
+    if safe is None:
+        return None, "null"
+    if isinstance(safe, bool):
+        return ("true" if safe else "false"), "boolean"
+    if isinstance(safe, int):
+        return str(safe), "integer"
+    if isinstance(safe, float):
+        if not np.isfinite(safe):
+            return None, "null"
+        return repr(safe), "number"
+    if isinstance(safe, str):
+        return safe, "string"
+    return json.dumps(safe, sort_keys=True), "json"
+
+
+def _flatten_detail_values(value: Any, prefix: str = "") -> list[tuple[str, Any]]:
+    """Flatten nested dictionaries/lists into key-value rows for model_run_details."""
+    rows: list[tuple[str, Any]] = []
+    if isinstance(value, dict):
+        if not value:
+            return [(prefix or "value", {})]
+        for key, child in value.items():
+            key_name = f"{prefix}.{key}" if prefix else str(key)
+            rows.extend(_flatten_detail_values(child, key_name))
+    elif isinstance(value, (list, tuple)):
+        if not value:
+            return [(prefix or "value", [])]
+        for index, child in enumerate(value):
+            key_name = f"{prefix}[{index}]" if prefix else f"[{index}]"
+            rows.extend(_flatten_detail_values(child, key_name))
+    else:
+        rows.append((prefix or "value", value))
+    return rows
+
+
+def _finite_or_none(value: Any) -> float | None:
+    """Convert a metric to a finite float, or SQL NULL for NaN/infinity."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if np.isfinite(number) else None
+
+
 def _record_training_run(bundle: dict[str, Any]) -> None:
-    """Persist a summary row of this training run into `model_training_runs`."""
+    """Persist training metadata in the normalized 3NF model-run tables.
+
+    The 3NF schema deliberately has no best_features_json, best_params_json,
+    or details_json columns. Those values are written to child tables instead:
+    model_run_features, model_run_parameters, and model_run_details.
+    """
     try:
         init_tables()
         why = build_win_explanation(bundle)
         tm = bundle["test_metrics"]
         split = bundle["split_summary"]
+        run_id = str(bundle["run_id"])
 
         cv_clean = bundle["cv_results"].drop(columns=["fold_maes"], errors="ignore")
         details = {
+            "feature_set_description": FEATURE_SET_DESCRIPTIONS.get(
+                bundle["best_experiment"], ""
+            ),
+            "split_summary": split,
+            "win_explanation": why,
             "cv_results": cv_clean.to_dict(orient="records"),
             "fold_windows": bundle["fold_windows"].to_dict(orient="records"),
-            "importance": bundle["importance_df"].to_dict(orient="records"),
+            "permutation_importance": bundle["importance_df"].to_dict(orient="records"),
             "fold_maes_by_model": bundle["cv_results"][
                 ["experiment", "model", "fold_maes"]
             ].to_dict(orient="records"),
+            "tuning_results": bundle.get("tuning_df", pd.DataFrame()).to_dict(
+                orient="records"
+            ),
         }
 
         params_clean = {
-            k.replace("model__", ""): v for k, v in bundle.get("best_params", {}).items()
+            str(key).replace("model__", "", 1): value
+            for key, value in bundle.get("best_params", {}).items()
+        }
+
+        trained_at = bundle["trained_at"]
+        if isinstance(trained_at, pd.Timestamp):
+            trained_at = trained_at.to_pydatetime()
+
+        parent_values = {
+            "run_id": run_id,
+            "trained_at": trained_at,
+            "training_sql": bundle["training_sql"],
+            "training_rows": int(split["total_rows"]),
+            "dev_rows": int(split["dev_rows"]),
+            "test_rows": int(split["test_rows"]),
+            "n_weeks": int(split["total_weeks"]),
+            "date_min": split["date_min"],
+            "date_max": split["date_max"],
+            "best_experiment": bundle["best_experiment"],
+            "best_model_name": bundle["best_model_name"],
+            "baseline_cv_mae": _finite_or_none(why["baseline_mae"]),
+            "best_cv_mae": _finite_or_none(why["pre_tune_cv_mae"]),
+            "tuned_cv_mae": _finite_or_none(why["tuned_cv_mae"]),
+            "runner_up_model": why["runner_up_model"],
+            "runner_up_cv_mae": _finite_or_none(why["runner_up_mae"]),
+            "test_mae_log": _finite_or_none(tm.get("mae_log")),
+            "test_rmse_log": _finite_or_none(tm.get("rmse_log")),
+            "test_r2_log": _finite_or_none(tm.get("r2_log")),
+            "test_mae_pe": _finite_or_none(tm.get("mae_pe")),
+            "test_rmse_pe": _finite_or_none(tm.get("rmse_pe")),
+            "cv_time_s": _finite_or_none(bundle.get("cv_time_s")),
+            "tune_time_s": _finite_or_none(bundle.get("tune_time_s")),
+            "total_time_s": _finite_or_none(bundle.get("total_time_s")),
         }
 
         with engine.begin() as conn:
+            # Insert/update the run-level record using only columns that exist
+            # in the normalized model_training_runs table.
             conn.execute(
                 text("""
                     INSERT INTO model_training_runs (
                         run_id, trained_at, training_sql, training_rows,
                         dev_rows, test_rows, n_weeks, date_min, date_max,
-                        best_experiment, best_model_name, best_features_json,
-                        best_params_json, baseline_cv_mae, best_cv_mae, tuned_cv_mae,
-                        runner_up_model, runner_up_cv_mae,
-                        test_mae_log, test_rmse_log, test_r2_log,
-                        test_mae_pe, test_rmse_pe,
-                        cv_time_s, tune_time_s, total_time_s, details_json
+                        best_experiment, best_model_name, baseline_cv_mae,
+                        best_cv_mae, tuned_cv_mae, runner_up_model,
+                        runner_up_cv_mae, test_mae_log, test_rmse_log,
+                        test_r2_log, test_mae_pe, test_rmse_pe,
+                        cv_time_s, tune_time_s, total_time_s
                     ) VALUES (
                         :run_id, :trained_at, :training_sql, :training_rows,
                         :dev_rows, :test_rows, :n_weeks, :date_min, :date_max,
-                        :best_experiment, :best_model_name, :best_features_json,
-                        :best_params_json, :baseline_cv_mae, :best_cv_mae, :tuned_cv_mae,
-                        :runner_up_model, :runner_up_cv_mae,
-                        :test_mae_log, :test_rmse_log, :test_r2_log,
-                        :test_mae_pe, :test_rmse_pe,
-                        :cv_time_s, :tune_time_s, :total_time_s, :details_json
+                        :best_experiment, :best_model_name, :baseline_cv_mae,
+                        :best_cv_mae, :tuned_cv_mae, :runner_up_model,
+                        :runner_up_cv_mae, :test_mae_log, :test_rmse_log,
+                        :test_r2_log, :test_mae_pe, :test_rmse_pe,
+                        :cv_time_s, :tune_time_s, :total_time_s
                     )
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        trained_at = excluded.trained_at,
+                        training_sql = excluded.training_sql,
+                        training_rows = excluded.training_rows,
+                        dev_rows = excluded.dev_rows,
+                        test_rows = excluded.test_rows,
+                        n_weeks = excluded.n_weeks,
+                        date_min = excluded.date_min,
+                        date_max = excluded.date_max,
+                        best_experiment = excluded.best_experiment,
+                        best_model_name = excluded.best_model_name,
+                        baseline_cv_mae = excluded.baseline_cv_mae,
+                        best_cv_mae = excluded.best_cv_mae,
+                        tuned_cv_mae = excluded.tuned_cv_mae,
+                        runner_up_model = excluded.runner_up_model,
+                        runner_up_cv_mae = excluded.runner_up_cv_mae,
+                        test_mae_log = excluded.test_mae_log,
+                        test_rmse_log = excluded.test_rmse_log,
+                        test_r2_log = excluded.test_r2_log,
+                        test_mae_pe = excluded.test_mae_pe,
+                        test_rmse_pe = excluded.test_rmse_pe,
+                        cv_time_s = excluded.cv_time_s,
+                        tune_time_s = excluded.tune_time_s,
+                        total_time_s = excluded.total_time_s
                 """),
-                {
-                    "run_id": bundle["run_id"],
-                    "trained_at": bundle["trained_at"],
-                    "training_sql": bundle["training_sql"],
-                    "training_rows": split["total_rows"],
-                    "dev_rows": split["dev_rows"],
-                    "test_rows": split["test_rows"],
-                    "n_weeks": split["total_weeks"],
-                    "date_min": split["date_min"],
-                    "date_max": split["date_max"],
-                    "best_experiment": bundle["best_experiment"],
-                    "best_model_name": bundle["best_model_name"],
-                    "best_features_json": json.dumps(bundle["best_features"]),
-                    "best_params_json": json.dumps(params_clean, sort_keys=True),
-                    "baseline_cv_mae": why["baseline_mae"],
-                    "best_cv_mae": why["pre_tune_cv_mae"],
-                    "tuned_cv_mae": why["tuned_cv_mae"],
-                    "runner_up_model": why["runner_up_model"],
-                    "runner_up_cv_mae": why["runner_up_mae"],
-                    "test_mae_log": tm["mae_log"],
-                    "test_rmse_log": tm["rmse_log"],
-                    "test_r2_log": tm["r2_log"],
-                    "test_mae_pe": tm["mae_pe"],
-                    "test_rmse_pe": tm["rmse_pe"],
-                    "cv_time_s": bundle["cv_time_s"],
-                    "tune_time_s": bundle["tune_time_s"],
-                    "total_time_s": bundle["total_time_s"],
-                    "details_json": json.dumps(details),
-                },
+                parent_values,
             )
+
+            # Replace any previous child records if this run_id is being saved again.
+            for table_name in (
+                "model_run_features",
+                "model_run_parameters",
+                "model_run_details",
+            ):
+                conn.execute(
+                    text(f"DELETE FROM {table_name} WHERE run_id = :run_id"),
+                    {"run_id": run_id},
+                )
+
+            # Store selected features as ordered child records.
+            for index, feature_name in enumerate(bundle["best_features"]):
+                conn.execute(
+                    text("""
+                        INSERT INTO model_run_features
+                            (run_id, feature_name, feature_order)
+                        VALUES (:run_id, :feature_name, :feature_order)
+                    """),
+                    {
+                        "run_id": run_id,
+                        "feature_name": str(feature_name),
+                        "feature_order": index,
+                    },
+                )
+
+            # Store hyperparameters in key/value rows with their original types.
+            for parameter_name, parameter_value in params_clean.items():
+                stored_value, value_type = _value_for_child_table(parameter_value)
+                conn.execute(
+                    text("""
+                        INSERT INTO model_run_parameters
+                            (run_id, parameter_name, parameter_value, value_type)
+                        VALUES (:run_id, :parameter_name, :parameter_value, :value_type)
+                    """),
+                    {
+                        "run_id": run_id,
+                        "parameter_name": parameter_name[:100],
+                        "parameter_value": stored_value,
+                        "value_type": value_type,
+                    },
+                )
+
+            # Store diagnostics and experiment results as normalized detail rows.
+            used_keys: set[str] = set()
+            for detail_key, detail_value in _flatten_detail_values(details):
+                base_key = str(detail_key)[:150]
+                key = base_key
+                suffix = 1
+                while key in used_keys:
+                    marker = f"_{suffix}"
+                    key = f"{base_key[:150 - len(marker)]}{marker}"
+                    suffix += 1
+                used_keys.add(key)
+                stored_value, value_type = _value_for_child_table(detail_value)
+                conn.execute(
+                    text("""
+                        INSERT INTO model_run_details
+                            (run_id, detail_key, detail_value, value_type)
+                        VALUES (:run_id, :detail_key, :detail_value, :value_type)
+                    """),
+                    {
+                        "run_id": run_id,
+                        "detail_key": key,
+                        "detail_value": stored_value,
+                        "value_type": value_type,
+                    },
+                )
+
     except Exception as exc:
-        logger.warning("Could not persist model_training_runs record: %s", exc)
+        logger.exception("Could not persist model training run %s: %s", bundle.get("run_id"), exc)
 
 
 def load_training_runs() -> pd.DataFrame:
@@ -593,7 +795,17 @@ def train_and_evaluate(
     """Pull training panel via SQL, run CV selection + GridSearchCV + test evaluation."""
     sql = training_sql or DEFAULT_TRAINING_SQL
     model_df = load_sql_dataset(sql)
-    signature = (sql, len(model_df), str(model_df["week_ending"].max()))
+    # Include a content fingerprint: row count and latest date alone can miss
+    # corrections to historical observations with unchanged dataset dimensions.
+    row_hashes = pd.util.hash_pandas_object(model_df, index=True).values
+    data_fingerprint = hashlib.sha256(row_hashes.tobytes()).hexdigest()
+    signature = (
+        sql,
+        len(model_df),
+        str(model_df["week_ending"].min()),
+        str(model_df["week_ending"].max()),
+        data_fingerprint,
+    )
 
     bundle_file = _bundle_path()
     if not force_retrain and bundle_file.exists():
@@ -714,9 +926,20 @@ def train_and_score(
 
     predicted_log_pe = pipeline.predict(latest[best_features])
     latest["fair_pe"] = np.exp(predicted_log_pe)
-    latest["upside"] = latest["fair_pe"] / latest["pe_ratio"] - 1.0
 
-    scored = latest.sort_values("upside", ascending=False).reset_index(drop=True)
+    # The scoring view intentionally retains stocks with zero/negative/missing
+    # EPS. They can receive a fair_pe estimate, but upside is undefined when
+    # there is no valid positive market P/E to compare against.
+    market_pe = pd.to_numeric(latest["pe_ratio"], errors="coerce")
+    valid_market_pe = market_pe.notna() & np.isfinite(market_pe) & (market_pe > 0)
+    latest["upside"] = np.nan
+    latest.loc[valid_market_pe, "upside"] = (
+        latest.loc[valid_market_pe, "fair_pe"] / market_pe.loc[valid_market_pe] - 1.0
+    )
+
+    scored = latest.sort_values(
+        "upside", ascending=False, na_position="last"
+    ).reset_index(drop=True)
     return scored, pipeline
 
 

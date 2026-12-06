@@ -1,12 +1,13 @@
 # Dualis: A Dual-Wing Algorithmic Trading Engine
 
-Dualis is a paper-trading system built to mirror how a quantitative fund is structured internally: a **research and portfolio-construction layer** that decides *what* to trade, and a **matching-engine layer** that decides *how* to trade it. Rather than one monolithic script, it is split into two independently deployable services — **Wing B** (analytics and signal generation) and **Wing A** (portfolio construction and execution) — that communicate through a versioned file contract. Either wing can be developed, tested, or restarted without touching the other.
+Dualis is a paper-trading system built to mirror how a quantitative fund is structured internally: a **research and portfolio-construction layer** that decides *what* to trade, and a **matching-engine layer** that decides *how* to trade it. Rather than one monolithic script, it is split into two independently deployable services — **Wing B** (analytics and signal generation) and **Wing A** (portfolio construction and execution) — that communicate through a shared JSON signal contract. Either wing can be developed, tested, or restarted without touching the other.
 
 It covers the stack end to end: **ML-based alpha modeling, a human-analyst override path, a multithreaded C++ matching engine with an O(1) array-based price book, ZeroMQ between the Python execution layer and the C++ engine, optional TimescaleDB persistence, and a live FastAPI + React monitoring dashboard.** It runs entirely on your machine — no cloud account is needed, and Docker is only used for the optional TimescaleDB.
 
 ## Table of Contents
 - [Architecture Overview](#architecture-overview)
 - [What Is Real and What Is Simulated](#what-is-real-and-what-is-simulated)
+- [Wing B Database: 3NF Tables, Relationships and Data Flow](#wing-b-database-3nf-tables-relationships-and-data-flow)
 - [Data Flow: Signal to Fill, by Exact File](#data-flow-signal-to-fill-by-exact-file)
 - [Wing B: The Analytics & Signal Generation Core](#wing-b-the-analytics--signal-generation-core)
 - [The Signal Contract: Bridging Wing B and Wing A](#the-signal-contract-bridging-wing-b-and-wing-a)
@@ -22,7 +23,7 @@ It covers the stack end to end: **ML-based alpha modeling, a human-analyst overr
 
 There are two service boundaries, and they use different transports on purpose:
 
-- **Wing B → Wing A: a polled local file directory** (`wing-bb/signals_out/signals/`). Wing B writes one JSON file per signal; Wing A polls the directory. This is the research/execution decoupling — neither side needs the other to be running.
+- **Wing B → Wing A: a polled local file directory** (`wing-bb/signals_out/signals/{model,analyst}/`). Wing B writes one JSON file per signal; Wing A polls the directory. This is the research/execution decoupling — neither side needs the other to be running.
 - **Inside Wing A: ZeroMQ** between the Python execution layer and the C++ engine — PUSH/PULL for orders (and market-depth updates) going in, PUB/SUB for fills coming back. This is the low-latency hot path.
 
 The two wings:
@@ -44,19 +45,301 @@ Alpaca is used **only as a quote feed** — no order is ever sent to Alpaca, and
 
 Because no one else trades in the local book, a resting limit order fills only when the **live quote crosses it**: `BookRouter` checks every incoming quote against our resting orders, and if the market has moved through one it injects a synthetic opposite-side market order that fills through the normal matching path, at our limit price. A limit order priced at the mid can therefore take several ticks — or minutes — to fill, and is not guaranteed to fill at all.
 
+## Wing B Database: 3NF Tables, Relationships and Data Flow
+
+Wing B uses a normalized relational schema for market data, financial fundamentals, macroeconomic observations, analyst inputs, and model-training history. The base schema contains **12 physical tables**. The SQL views are derived query layers; they are **not additional physical tables**.
+
+### 1. Entity-relationship diagram: the 12 base tables
+
+```mermaid
+erDiagram
+    SECTORS o|--o{ SECURITIES : "classifies"
+    SECURITIES ||--o{ SECTOR_PRICES : "has daily prices"
+    SECURITIES ||--o{ WEEKLY_MARKET : "has weekly features"
+    SECURITIES ||--o{ SEC_FUNDAMENTALS : "has SEC facts"
+    SECURITIES ||--o{ ANALYST_SIGNALS : "is the signal ticker"
+    MACRO_SERIES ||--o{ MACRO_INDICATORS : "defines observations"
+    SECTOR_PRICES ||--o| WEEKLY_MARKET : "provides weekly snapshot"
+    MODEL_TRAINING_RUNS ||--o{ MODEL_RUN_FEATURES : "records features"
+    MODEL_TRAINING_RUNS ||--o{ MODEL_RUN_PARAMETERS : "records parameters"
+    MODEL_TRAINING_RUNS ||--o{ MODEL_RUN_DETAILS : "records diagnostics"
+
+    SECTORS {
+        INTEGER sector_id PK
+        VARCHAR_50 sector_name UK
+    }
+    SECURITIES {
+        VARCHAR_10 ticker PK
+        VARCHAR_120 company_name
+        INTEGER sector_id FK
+    }
+    MACRO_SERIES {
+        VARCHAR_20 series_id PK
+        VARCHAR_100 series_name
+    }
+    SECTOR_PRICES {
+        DATE trade_date PK
+        VARCHAR_10 ticker PK, FK
+        FLOAT open
+        FLOAT high
+        FLOAT low
+        FLOAT close
+        FLOAT adj_close
+        BIGINT volume
+        FLOAT dividends
+        FLOAT stock_splits
+    }
+    WEEKLY_MARKET {
+        DATE week_ending PK
+        VARCHAR_10 ticker PK, FK
+        DATE as_of_date UK
+        FLOAT momentum_1m
+        FLOAT momentum_3m
+        FLOAT momentum_6m
+        FLOAT momentum_12m
+        FLOAT volatility_20d
+        FLOAT volatility_60d
+        FLOAT max_drawdown_60d
+        FLOAT log_avg_dollar_volume_20d
+        FLOAT volume_ratio_20d
+        FLOAT atr_pct_14d
+        FLOAT beta_252d
+        FLOAT relative_momentum_6m
+    }
+    SEC_FUNDAMENTALS {
+        VARCHAR_10 ticker PK, FK
+        DATE period_end PK
+        DATE available_date
+        VARCHAR_64 availability_method
+        FLOAT net_income_q
+        FLOAT diluted_eps_q
+        FLOAT total_assets
+        FLOAT rev_growth
+        FLOAT margin
+        FLOAT ttm_eps
+    }
+    MACRO_INDICATORS {
+        DATE obs_date PK
+        VARCHAR_20 series_id PK, FK
+        DATE available_date
+        FLOAT value
+    }
+    ANALYST_SIGNALS {
+        INTEGER id PK
+        VARCHAR_10 ticker FK
+        TIMESTAMP created_at
+        VARCHAR_5 direction
+        INTEGER conviction
+        TEXT thesis
+        TIMESTAMP expires_at
+    }
+    MODEL_TRAINING_RUNS {
+        VARCHAR_36 run_id PK
+        TIMESTAMP trained_at
+        TEXT training_sql
+        INTEGER training_rows
+        VARCHAR_64 best_experiment
+        VARCHAR_64 best_model_name
+        FLOAT best_cv_mae
+        FLOAT test_mae_log
+        FLOAT test_rmse_log
+    }
+    MODEL_RUN_FEATURES {
+        VARCHAR_36 run_id PK, FK
+        VARCHAR_100 feature_name PK
+        INTEGER feature_order
+    }
+    MODEL_RUN_PARAMETERS {
+        VARCHAR_36 run_id PK, FK
+        VARCHAR_100 parameter_name PK
+        TEXT parameter_value
+        VARCHAR_20 value_type
+    }
+    MODEL_RUN_DETAILS {
+        VARCHAR_36 run_id PK, FK
+        VARCHAR_150 detail_key PK
+        TEXT detail_value
+        VARCHAR_20 value_type
+    }
+```
+
+**How to read the relationships**
+
+- `sectors` → `securities`: one sector can classify many securities. A security's `sector_id` is optional.
+- `securities` → `sector_prices`, `weekly_market`, `sec_fundamentals`, and `analyst_signals`: each of these rows references a valid ticker in `securities`.
+- `macro_series` → `macro_indicators`: one FRED series definition, such as `DGS10`, can have many dated observations.
+- `sector_prices` → `weekly_market`: each weekly feature row points to the exact daily price row used for its weekly snapshot. The composite foreign key is `weekly_market(as_of_date, ticker)` → `sector_prices(trade_date, ticker)`. The unique `(as_of_date, ticker)` constraint means a daily row can be used by at most one weekly row.
+- `model_training_runs` → the three `model_run_*` tables: each training run has zero or many feature, parameter, and diagnostic-detail rows. The `run_id` foreign keys connect those child records to their parent run.
+
+### 2. Base-table inventory: what each table stores
+
+| Table | Role | Data stored |
+|---|---|---|
+| `sectors` | Reference/dimension | One row per sector name, identified by `sector_id`. |
+| `securities` | Reference/dimension | One row per ticker, its company name, and an optional `sector_id`. |
+| `macro_series` | Reference/dimension | FRED series identifiers and their readable names, such as `DGS10`, `CPIAUCSL`, `UNRATE`, and `VIXCLS`. |
+| `sector_prices` | Market fact | Daily yfinance OHLCV, adjusted close, dividends, and stock splits, keyed by `(trade_date, ticker)`. |
+| `weekly_market` | Market-feature fact | Weekly momentum, volatility, drawdown, liquidity, ATR, beta, and relative-momentum features. It references the daily snapshot rather than repeating OHLCV and sector fields. |
+| `sec_fundamentals` | Fundamentals fact | Quarterly SEC-derived net income, diluted EPS, total assets, revenue growth, margin, TTM EPS, fiscal period end, and availability metadata. |
+| `macro_indicators` | Macro fact | FRED/ALFRED observations: observation date, availability date, series ID, and numeric value. |
+| `analyst_signals` | Human-input/audit fact | Analyst-created ticker, long/short direction, conviction, thesis, creation time, and expiry. |
+| `model_training_runs` | Model-run parent | One summary row per training run: dataset range and counts, selected experiment/model, CV and test metrics, and execution timings. |
+| `model_run_features` | Model-run child | The selected feature names and their order for a run. |
+| `model_run_parameters` | Model-run child | Hyperparameter names, stored values, and value types for a run. |
+| `model_run_details` | Model-run child | Flattened experiment results, fold diagnostics, importance values, and other run details as key/value records. |
+
+### 3. Data lineage: how source data reaches the tables and model
+
+```mermaid
+flowchart TB
+    subgraph SOURCES["External sources and human input"]
+        YF["yfinance<br/>daily OHLCV + corporate actions<br/>SPY benchmark"]
+        SEC["SEC EDGAR Company Facts<br/>quarterly XBRL facts + filing dates"]
+        FRED["FRED / ALFRED<br/>macro observations + availability dates"]
+        HUMAN["Streamlit analyst publisher<br/>ticker, direction, conviction, thesis"]
+    end
+
+    subgraph ETL["Wing B Python ETL"]
+        PIPE["run_etl.py → etl/pipeline.py"]
+        PRICE_CLEAN["Price validation / deduplication<br/>Polars cleaning"]
+        MARKET_FE["Rolling market features<br/>then weekly sampling"]
+        SEC_CLEAN["SEC fundamentals cleaning<br/>period_end + available_date"]
+        MACRO_CLEAN["FRED / ALFRED shaping<br/>obs_date + available_date"]
+        LOADER["common/db.py<br/>load_domain_frames()"]
+    end
+
+    subgraph BASE["3NF base tables"]
+        SECTORS["sectors"]
+        SECURITIES["securities"]
+        PRICES["sector_prices"]
+        WEEKLY["weekly_market"]
+        FUND["sec_fundamentals"]
+        SERIES["macro_series"]
+        MACRO["macro_indicators"]
+        ANALYST["analyst_signals"]
+        RUNS["model_training_runs"]
+        RUN_FEATURES["model_run_features"]
+        RUN_PARAMS["model_run_parameters"]
+        RUN_DETAILS["model_run_details"]
+    end
+
+    subgraph VIEWS["SQL views — derived, not base tables"]
+        MACRO_VIEW["v_macro_factors"]
+        PIT["v_weekly_pit_panel"]
+        TRAIN["v_training_dataset"]
+        SCORE_VIEW["v_scoring_universe"]
+        DASH_VIEW["sector_fundamentals<br/>(dashboard view)"]
+    end
+
+    subgraph MODEL["Model and signal output"]
+        VAL["analytics/valuation.py<br/>train, evaluate, score"]
+        SCORER["scoring/scorer.py<br/>rank valid upside into signals"]
+        WRITER["common/signal_writer.py<br/>build JSON contract + write files"]
+        FILES[("signals_out/signals/{model,analyst}/*.json")]
+        WINGA["Wing A signal ingestor"]
+    end
+
+    YF --> PIPE
+    SEC --> PIPE
+    FRED --> PIPE
+    PIPE --> PRICE_CLEAN
+    PIPE --> PRICE_CLEAN
+    PIPE --> MARKET_FE
+    PRICE_CLEAN --> LOADER
+    MARKET_FE --> LOADER
+    SEC --> SEC_CLEAN
+    SEC_CLEAN --> LOADER
+    FRED --> MACRO_CLEAN
+    MACRO_CLEAN --> LOADER
+
+    LOADER --> SECTORS
+    LOADER --> SECURITIES
+    LOADER --> SERIES
+    LOADER --> PRICES
+    LOADER --> WEEKLY
+    LOADER --> FUND
+    LOADER --> MACRO
+
+    SECTORS --> SECURITIES
+    SECURITIES --> PRICES
+    SECURITIES --> WEEKLY
+    SECURITIES --> FUND
+    PRICES --> WEEKLY
+    SERIES --> MACRO
+
+    MACRO --> MACRO_VIEW
+    SERIES --> MACRO_VIEW
+    PRICES --> PIT
+    WEEKLY --> PIT
+    SECURITIES --> PIT
+    SECTORS --> PIT
+    FUND --> PIT
+    MACRO_VIEW --> PIT
+    MACRO --> PIT
+    PIT --> TRAIN
+    PIT --> SCORE_VIEW
+    SCORE_VIEW --> DASH_VIEW
+
+    TRAIN --> VAL
+    SCORE_VIEW --> VAL
+    VAL --> RUNS
+    RUNS --> RUN_FEATURES
+    RUNS --> RUN_PARAMS
+    RUNS --> RUN_DETAILS
+    VAL --> SCORER
+    SCORER --> WRITER
+    HUMAN --> ANALYST
+    HUMAN --> WRITER
+    WRITER --> FILES
+    FILES --> WINGA
+```
+
+**Load order matters.** `load_domain_frames()` first synchronises reference rows in `sectors`, `securities`, and `macro_series`. It then upserts daily prices into `sector_prices` before weekly rows in `weekly_market`, followed by SEC and FRED facts. This order satisfies the foreign-key dependencies. The loader also removes duplicated `sector` and `series_name` values from fact frames and maps a macro `observation_date` field to `obs_date`.
+
+### 4. SQL views: how normalized tables become model-ready data
+
+The base tables store domain facts separately. The views assemble them into wider analytical projections without storing another copy of the combined dataset.
+
+| View | Reads from / purpose |
+|---|---|
+| `v_macro_factors` | Reads `macro_indicators` and `macro_series`; calculates CPI year-on-year growth and exposes the selected macro series in a consistent long format. |
+| `v_weekly_pit_panel` | Joins `weekly_market` to the matching `sector_prices` row, obtains sector through `securities` → `sectors`, selects SEC facts available by the weekly `as_of_date`, and attaches the latest eligible macro observations. It calculates `pe_ratio` and `log_pe`. |
+| `v_training_dataset` | Filters the panel to historical rows with a valid positive close and positive TTM EPS, giving the model a valid P/E and log-P/E target. |
+| `v_scoring_universe` | Keeps the latest weekly row for each ticker. It deliberately retains companies with zero, negative, or missing EPS; their P/E and upside may be `NULL`. |
+| `sector_fundamentals` | A dashboard-friendly view over `v_scoring_universe`, not a physical base table. It exposes the latest company snapshot. |
+
+**Point-in-time rules:** the SEC lookup uses `available_date <= as_of_date`; the macro lookup uses the stricter `available_date < as_of_date`. CPI YoY is calculated in `v_macro_factors` using the observation 12 monthly records earlier. `pe_ratio` is calculated as `close / ttm_eps` only where both are positive, and `log_pe` is the natural logarithm of that ratio.
+
+### 5. Important distinction: base tables versus views and legacy tables
+
+- The active schema has **12 physical base tables** listed above.
+- `v_macro_factors`, `v_weekly_pit_panel`, `v_training_dataset`, `v_scoring_universe`, and `sector_fundamentals` are **SQL views**, not physical tables.
+- In the 3NF design, `sector_fundamentals` is a view. The old physical table with that name is archived by the migration as a `_legacy_backup` table.
+- The old `weekly_features` table, if present, is also archived by the migration. The active weekly feature table is `weekly_market`.
+- Wing A's optional TimescaleDB persistence for execution/PnL is separate from Wing B's normalized analytics database.
+
+**Current schema assumptions and limits**
+
+- `securities` stores the current sector mapping for a ticker. It does not preserve sector history; point-in-time historical sector classification would need a dated sector-history table.
+- `macro_indicators` stores one first-release record per `(obs_date, series_id)`. It is not a complete store of every later ALFRED revision/vintage.
+- `sec_fundamentals` stores one selected record per `(ticker, period_end)`. Multiple amended filings or restatements are not separately versioned in this schema.
+- The supplied `migrate_to_3nf.py` migration utility is for an existing file-backed SQLite database. It creates a timestamped backup before changing the database; it is not a PostgreSQL migration utility.
+
+---
+
 ## Data Flow: Signal to Fill, by Exact File
 
-The diagram traces one signal — `{"symbol":"AAPL","signal":0.8,"confidence":0.8,"target_qty":400,"limit_price_bps":0}` — through every file it touches, from Wing B to a fill on the dashboard.
+The diagram traces one model signal — `{"symbol":"AAPL","signal":0.8,"confidence":0.8,"target_qty":400,"limit_price_bps":0}` — through the local JSON handoff and execution path, from Wing B to a fill on the dashboard.
 
 ```mermaid
 graph TD
     subgraph WingB["WING B — Analytics & Signal Generation"]
-        ETL["run_etl.py → etl/pipeline.py<br/>yfinance + SEC EDGAR + FRED/ALFRED → Domain Tables"]
-        SQL["common/views.sql<br/>v_weekly_pit_panel → v_training_dataset / v_scoring_universe"]
+        ETL["run_etl.py → etl/pipeline.py<br/>extract, clean, engineer, load_domain_frames()"]
+        SQL["common/views.sql<br/>v_macro_factors → v_weekly_pit_panel<br/>→ training / scoring / dashboard views"]
         SCORE["run_score.py → scoring/scorer.py<br/>SQL-driven valuation model → alpha score<br/>(looped, ~every 30s)"]
         ANALYST["dashboard/pages/5_signal_publisher.py<br/>human analyst UI (Streamlit)"]
-        DB[("SQLite / Postgres<br/>domain tables + analyst_signals")]
-        WRITER["common/signal_writer.py<br/>validate + serialize to contract"]
+        DB[("Wing B SQL database<br/>12 normalized 3NF base tables<br/>+ 5 SQL views")]
+        WRITER["common/signal_writer.py<br/>build contract JSON + write local files"]
 
         ETL --> DB --> SQL --> SCORE
         SCORE --> WRITER
@@ -64,7 +347,7 @@ graph TD
         ANALYST --> WRITER
     end
 
-    SIGDIR[("wing-bb/signals_out/signals/*.json<br/>the contract")]
+    SIGDIR[("wing-bb/signals_out/signals/{model,analyst}/*.json<br/>shared local JSON contract")]
     WRITER -- "writes AlphaSignal JSON" --> SIGDIR
 
     subgraph WingA["WING A — Portfolio Construction & Execution (Python)"]
@@ -134,27 +417,58 @@ Wing B owns data processing and modeling. It blends **systematic, ML-driven sign
 
 ### 1. Data pipeline & SQL point-in-time layer
 
-`run_etl.py` → `etl/pipeline.py` pulls three independent, point-in-time data sources across 16 stocks in four sectors (plus `SPY` as benchmark):
+`run_etl.py` → `etl/pipeline.py` orchestrates three external data sources. The Python ETL performs extraction, validation, cleaning, and feature engineering; `common/db.py::load_domain_frames()` loads the normalized facts and their reference rows.
 
-- **Prices (`yfinance`)** — 10 years of daily OHLCV and corporate actions (`auto_adjust=False`, `SPY` included) cleaned with Polars (`sector_prices`) and enriched with rolling momentum, volatility, 60-day max drawdown, dollar-volume liquidity, 14-day ATR, 252-day beta, and 6-month relative momentum (`weekly_market`).
-- **Fundamentals (SEC EDGAR Company Facts)** — quarterly US-GAAP revenue, net income, diluted EPS, and total assets (`sec_fundamentals`) with Q4 derived from annual 10-K minus Q1–Q3, gap-safe rolling TTM calculations, local JSON caching, and `available_date = filed + 1 day` to prevent lookahead bias.
-- **Macro (FRED / ALFRED)** — `DGS10` and `VIXCLS` made available the next business day, and `CPIAUCSL` and `UNRATE` pulled at their **first-release vintage dates** (`get_series_all_releases`) into `macro_indicators` (requires `FRED_API_KEY` in `wing-bb/.env`).
+- **Market data (`yfinance`)** — downloads daily OHLCV, adjusted close, dividends, and stock splits for the equity universe plus `SPY`. The cleaned equity observations are stored in `sector_prices`. `SPY` is retained during feature calculation to calculate beta and relative momentum, but is excluded from the equity price and weekly-feature tables. Rolling momentum, volatility, drawdown, liquidity, ATR, beta, and relative momentum are sampled at each ticker's final trading observation of the week and stored in `weekly_market`.
+- **Company fundamentals (SEC EDGAR Company Facts)** — quarterly Company Facts observations are cleaned into `sec_fundamentals`. The active table stores `ticker`, `period_end`, `available_date`, `availability_method`, `net_income_q`, `diluted_eps_q`, `total_assets`, `rev_growth`, `margin`, and `ttm_eps`. Keeping the filing/availability date alongside the fiscal period end lets the SQL layer avoid using information before it was available.
+- **Macroeconomic data (FRED / ALFRED)** — the observation values are stored in `macro_indicators` (`obs_date`, `available_date`, `series_id`, `value`), while readable series definitions are stored once in `macro_series` (`series_id`, `series_name`). The configured series include `DGS10`, `CPIAUCSL`, `UNRATE`, and `VIXCLS`. The availability date supplied by the extractor is retained for point-in-time filtering.
+- **Reference data** — `sectors` stores each sector name once, and `securities` stores one row per ticker with an optional `sector_id`. The loader synchronizes these reference rows before inserting market and SEC facts. `macro_series` is also synchronized before macro observations are inserted.
 
-Rather than hardcoding joins and filters in Python, the ETL loads these clean domain tables into SQLite (`wing_b_local.db`; set `DATABASE_URL` for PostgreSQL) and leaves dataset assembly to **SQL views** in `wing-bb/common/views.sql` (`v_macro_factors` → `v_weekly_pit_panel` → `v_training_dataset`, `v_scoring_universe`, and the `sector_fundamentals` view). The SQL layer performs the point-in-time backward as-of joins (`sec.available_date <= as_of_date`, `macro.available_date < as_of_date`), CPI YoY calculation, `pe_ratio = close / ttm_eps`, and `log_pe` target filtering — so data rules, exclusions, or feature filters can be modified directly in SQL without rewriting Python ETL code.
+### 1.1 The active 3NF database
 
-If live fetching fails, `fetch_prices` and `fetch_sec_quarterly_fundamentals` **raise** rather than silently substituting fake data. Set `ALLOW_SYNTHETIC_DATA=true` to opt into synthetic data for offline/demo runs.
+The active schema contains 12 base tables:
+
+- **Reference tables:** `sectors`, `securities`, `macro_series`.
+- **Market and source facts:** `sector_prices`, `weekly_market`, `sec_fundamentals`, `macro_indicators`.
+- **Application/model records:** `analyst_signals`, `model_training_runs`, `model_run_features`, `model_run_parameters`, `model_run_details`.
+
+The key relationships are:
+
+- `sectors.sector_id` → `securities.sector_id`.
+- `securities.ticker` → `sector_prices.ticker`, `weekly_market.ticker`, `sec_fundamentals.ticker`, and `analyst_signals.ticker`.
+- `macro_series.series_id` → `macro_indicators.series_id`.
+- `weekly_market(as_of_date, ticker)` → `sector_prices(trade_date, ticker)` using a composite foreign key.
+- `model_training_runs.run_id` → each of `model_run_features.run_id`, `model_run_parameters.run_id`, and `model_run_details.run_id`.
+
+`weekly_market` stores only weekly engineered features; daily OHLCV stays in `sector_prices`. It does not repeat the sector name either: the sector is obtained through `securities` and `sectors` when the SQL view is built.
+
+### 1.2 SQL views: point-in-time joins and serving datasets
+
+The ETL does not pre-join every source into one wide DataFrame for storage. Instead, `wing-bb/common/views.sql` provides these read-only projections:
+
+1. `v_macro_factors` — transforms macro observations and calculates CPI year-on-year growth.
+2. `v_weekly_pit_panel` — combines the weekly market snapshot with its daily price row, the security's sector, the latest eligible SEC fundamental data, and the latest eligible macro observations.
+3. `v_training_dataset` — filters the panel to rows with a valid positive P/E target (`close > 0` and `ttm_eps > 0`).
+4. `v_scoring_universe` — selects the latest weekly observation per ticker without excluding loss-making companies. Their market P/E and upside can be `NULL`.
+5. `sector_fundamentals` — a dashboard-friendly view over the latest scoring universe; it is **not** a physical table in the new design.
+
+The SEC as-of lookup uses `available_date <= as_of_date`; the macro lookup uses `available_date < as_of_date`. The panel calculates `pe_ratio = close / ttm_eps` only when both values are positive, then calculates `log_pe = LN(pe_ratio)`. These rules keep the historical training panel aligned to information that was available at each weekly observation.
+
+`v_training_dataset` and `v_scoring_universe` are SQL views, so they do not duplicate and persist a second copy of the source facts. `analytics/valuation.py` queries them directly.
+
+If live fetching fails, the data-source layer is intended to fail rather than silently substitute synthetic observations unless synthetic mode has explicitly been enabled for an offline/demo run.
 
 ### 2. SQL-driven ML alpha generation
 
 `scoring/scorer.py` and `analytics/valuation.py` pull training and scoring data directly via SQL (`SELECT * FROM v_training_dataset ORDER BY week_ending, ticker` and `SELECT * FROM v_scoring_universe ORDER BY ticker`, with optional custom `training_sql` / `scoring_sql` overrides):
 
 - **Walk-forward model selection & tuning** — models `log_pe` (handling extreme right-skew in P/E ratios, converting back via `exp`) inside a leak-free `ColumnTransformer` + `Pipeline` (median imputation, standard scaling, one-hot `sector`). Evaluates five progressive feature sets (`A_baseline` to `E_add_liquidity`) across four candidates (`Baseline`, `Ridge`, `Random Forest`, `Gradient Boosting`) using date-grouped `TimeSeriesSplit` folds, tunes the winning architecture via `GridSearchCV` (`neg_mean_absolute_error`), and validates on a chronological 20% holdout split.
-- **Caching & explainability** — caches the fitted bundle (`MODEL_CACHE_DIR`, keyed by `(sql, row_count, max_week_ending)` so SQL or data edits invalidate automatically), and surfaces holdout metrics, CV results, permutation importance, and per-stock SHAP explanations in `dashboard/pages/4_valuation_model.py`.
+- **Caching & explainability** — caches the fitted bundle (`MODEL_CACHE_DIR`, keyed by the SQL, date range, row count, and a hash of the training dataset so historical data corrections invalidate the cache), and surfaces holdout metrics, CV results, permutation importance, and per-stock SHAP explanations in `dashboard/pages/4_valuation_model.py`.
 - **Signal construction** — ranks each ticker's predicted `upside = fair_pe / pe_ratio - 1` cross-sectionally across the universe and maps ranks into `[-1.0, +1.0]`, routing every signal through `common/signal_writer.py`.
 
 ### 3. Human-in-the-loop: the analyst signal bridge
 
-`dashboard/pages/5_signal_publisher.py` (part of the Streamlit app, `streamlit run wing-bb/dashboard/app.py`) lets an analyst inject a discretionary idea into the same path the model uses: ticker, direction, conviction (mapped to `confidence`), and a written thesis. The thesis is stored in the `analyst_signals` table (SQLite locally) as an audit trail, then written through `signal_writer.py` like any other signal. Wing A picks it up on its next poll.
+`dashboard/pages/5_signal_publisher.py` (part of the Streamlit app, `streamlit run wing-bb/dashboard/app.py`) lets an analyst inject a discretionary idea into the same path the model uses: ticker, direction, conviction (mapped to `confidence`), and a written thesis. The analyst entry is stored in the `analyst_signals` base table as an audit trail (with its ticker linked to `securities`), then emitted through `signal_writer.py` as a contract JSON file. Wing A picks it up on its next poll. Model-generated signals are emitted as files too; they are not rows in `analyst_signals`.
 
 ### 4. Scheduling
 
@@ -172,7 +486,7 @@ Airflow DAG definitions (`wing-bb/dags/`) exist as an option for scheduled deplo
 
 ## The Signal Contract: Bridging Wing B and Wing A
 
-Every producer writes through `common/signal_writer.py`, which enforces one JSON schema. This contract *is* the boundary between the wings:
+Every producer builds signals through `common/signal_writer.py` using the same JSON schema. The writer stores files under the configured local signal directory (by default `signals_out/signals/{model,analyst}/`). This contract *is* the boundary between the wings:
 
 ```json
 {
@@ -347,7 +661,7 @@ streamlit run wing-bb/dashboard/app.py
 - **Defence in depth on risk.** Two gates in two languages rather than one, so the last check doesn't rely on every upstream caller behaving.
 - **Inverse-volatility sizing instead of `signal × constant`.** The intent is that each idea contributes comparable *risk*, not comparable share count (see the volatility-estimate caveat below).
 - **TWAP slicing gated by a size threshold.** Small orders go out as a single order with no added latency; only orders above 500 shares are sliced.
-- **SQL-first separation between domain storage and ML training.** Wing B's Python ETL stores normalized domain tables (`weekly_market`, `sec_fundamentals`, `macro_indicators`), while `common/views.sql` owns the point-in-time joins, target calculation (`pe_ratio`, `log_pe`), and filtering. `analytics/valuation.py` queries `v_training_dataset` and `v_scoring_universe` directly via SQL, making dataset tweaks and slicing pure SQL changes rather than Python ETL rewrites.
+- **SQL-first separation between domain storage and ML training.** Wing B stores source facts in 3NF base tables (`sector_prices`, `weekly_market`, `sec_fundamentals`, `macro_indicators`) and shared reference data in (`sectors`, `securities`, `macro_series`). `common/views.sql` assembles point-in-time panels and targets without duplicating the normalized facts. `analytics/valuation.py` reads `v_training_dataset` and `v_scoring_universe`; training-run summaries and their feature, parameter, and diagnostic records are stored in the four normalized model-run tables.
 - **Fail loudly instead of faking data.** Fetch failures raise, the dashboard shows an error banner instead of mock numbers, and unimplemented metrics display "—".
 
 ## Known Limitations

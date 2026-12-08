@@ -8,15 +8,15 @@ pandas>=2.0           # used at the boundaries (DB I/O, yfinance)
 numpy>=1.24           # numerical arrays under everything
 
 # ── Database ───────────────────────────────────────────────────────
-SQLAlchemy>=2.0       # database toolkit; SQLite local, Postgres in prod
-# psycopg2-binary     # UNCOMMENT when pointing DATABASE_URL at PostgreSQL
+SQLAlchemy>=2.0            # database toolkit; SQLite local, Postgres in Docker/prod
+psycopg2-binary>=2.9.9     # PostgreSQL driver for isolated wing-b-db container
 
 # ── Machine learning ───────────────────────────────────────────────
 scikit-learn>=1.3     # GradientBoostingRegressor for the valuation model
 shap>=0.44            # per-prediction explanations (valuation page)
 
 # ── Dashboard ──────────────────────────────────────────────────────
-streamlit>=1.30       # the analyst web app
+streamlit>=1.45       # ML training & diagnostics monitoring dashboard
 
 # ── Data sources ───────────────────────────────────────────────────
 yfinance>=0.2         # free price history
@@ -25,8 +25,5 @@ requests>=2.31        # SEC EDGAR Company Facts API client
 
 # ── .env file loading — common/config.py reads FRED_API_KEY/DATABASE_URL from .env ──
 python-dotenv>=1.0.1
-
-# ── Messaging (optional locally) ───────────────────────────────────
-redis>=5.0            # instant signal notification to Wing A
 
 apache-airflow>=2.8.3

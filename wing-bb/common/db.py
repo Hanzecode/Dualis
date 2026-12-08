@@ -43,13 +43,19 @@ if engine.dialect.name == "sqlite":
         cursor.close()
 
 
-BASE_TABLE_DDL = [
-    """
-    CREATE TABLE IF NOT EXISTS sectors (
-        sector_id INTEGER PRIMARY KEY,
-        sector_name VARCHAR(50) NOT NULL UNIQUE
+def _build_base_table_ddl(dialect_name: str) -> list[str]:
+    sector_pk = (
+        "SERIAL PRIMARY KEY"
+        if dialect_name == "postgresql"
+        else "INTEGER PRIMARY KEY"
     )
-    """,
+    return [
+        f"""
+        CREATE TABLE IF NOT EXISTS sectors (
+            sector_id {sector_pk},
+            sector_name VARCHAR(50) NOT NULL UNIQUE
+        )
+        """,
     """
     CREATE TABLE IF NOT EXISTS securities (
         ticker VARCHAR(10) PRIMARY KEY,
@@ -130,18 +136,6 @@ BASE_TABLE_DDL = [
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS analyst_signals (
-        id INTEGER PRIMARY KEY,
-        created_at TIMESTAMP,
-        ticker VARCHAR(10) NOT NULL,
-        direction VARCHAR(5) NOT NULL CHECK (direction IN ('long', 'short')),
-        conviction INTEGER NOT NULL CHECK (conviction BETWEEN 1 AND 5),
-        thesis TEXT,
-        expires_at TIMESTAMP,
-        FOREIGN KEY (ticker) REFERENCES securities(ticker)
-    )
-    """,
-    """
     CREATE TABLE IF NOT EXISTS model_training_runs (
         run_id VARCHAR(36) PRIMARY KEY,
         trained_at TIMESTAMP,
@@ -199,14 +193,16 @@ BASE_TABLE_DDL = [
         FOREIGN KEY (run_id) REFERENCES model_training_runs(run_id) ON DELETE CASCADE
     )
     """,
-]
+    ]
+
+
+BASE_TABLE_DDL = _build_base_table_ddl(engine.dialect.name)
 
 INDEX_DDL = [
     "CREATE INDEX IF NOT EXISTS idx_wm_date_ticker ON weekly_market (as_of_date, ticker)",
     "CREATE INDEX IF NOT EXISTS idx_wm_ticker_week ON weekly_market (ticker, week_ending)",
     "CREATE INDEX IF NOT EXISTS idx_sec_ticker_available_period ON sec_fundamentals (ticker, available_date, period_end)",
     "CREATE INDEX IF NOT EXISTS idx_macro_series_available_obs ON macro_indicators (series_id, available_date, obs_date)",
-    "CREATE INDEX IF NOT EXISTS idx_signals_ticker_created ON analyst_signals (ticker, created_at)",
 ]
 
 MANAGED_VIEWS = (
@@ -494,6 +490,8 @@ def init_tables() -> None:
         )
 
     with engine.begin() as conn:
+        conn.execute(text("DROP INDEX IF EXISTS idx_signals_ticker_created"))
+        conn.execute(text("DROP TABLE IF EXISTS analyst_signals"))
         for ddl in BASE_TABLE_DDL:
             conn.execute(text(ddl))
         for ddl in INDEX_DDL:

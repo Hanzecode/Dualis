@@ -58,13 +58,11 @@ npm run dev
 
 ```python
 def get_fills(limit: int = 20) -> list[Fill]:
-    # Replace with:
-    conn = pg_pool.getconn()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM fills ORDER BY timestamp DESC LIMIT %s", (limit,))
-    rows = cur.fetchall()
-    pg_pool.putconn(conn)
-    return [Fill(**row) for row in rows]
+    # Or query Wing A's mandatory SQLite database:
+    #   from db import TradeDatabase
+    #   db = TradeDatabase.open_readonly("data/wing_a_trades.db")
+    #   return db.trade_history(limit=limit)
+    ...
 ```
 
 ### ZMQ signal consumer

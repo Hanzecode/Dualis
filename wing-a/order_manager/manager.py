@@ -22,6 +22,8 @@ from uuid import uuid4
 import zmq   # pip install pyzmq
 
 from config.settings import Settings, settings as default_settings
+from db.models import OrderRecord, OrderSliceRecord, utc_now_iso
+from db.store import TradeDatabase
 from portfolio.constructor import Order
 
 logger = logging.getLogger(__name__)
@@ -91,9 +93,11 @@ class OrderManager:
         self,
         on_fill: Callable[[dict], None],   # Called when a fill is confirmed
         cfg: Settings = default_settings,
+        db: Optional[TradeDatabase] = None,
     ):
         self._on_fill = on_fill   # → PnLTracker
         self._cfg = cfg
+        self._db = db
 
         # Active orders — keyed by our internal parent_id
         self._orders: Dict[str, ManagedOrder] = {}
@@ -125,20 +129,44 @@ class OrderManager:
         with self._lock:
             self._orders[parent_id] = managed
 
+        algo = "TWAP" if order.quantity > self.TWAP_THRESHOLD else "SINGLE"
+        if self._db is not None:
+            now = utc_now_iso()
+            session_id = self._db.ensure_session(self._cfg)
+            self._db.orders.insert(
+                OrderRecord(
+                    order_id=parent_id,
+                    session_id=session_id,
+                    signal_id=order.signal_id,
+                    symbol=order.symbol,
+                    side=order.side,
+                    order_type=order.order_type,
+                    requested_qty=order.quantity,
+                    limit_price_bps=order.price_bps,
+                    mid_price_bps=order.mid_price_bps,
+                    execution_algo=algo,
+                    status=managed.state.name,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+
         if order.quantity > self.TWAP_THRESHOLD:
             self._execute_twap(managed, order)
         else:
             self._send_child(managed, order.quantity, order.price_bps, order.order_type)
 
-    def on_fill(self, fill: dict) -> None:
+    def on_fill(self, fill: dict) -> Optional[str]:
         """
         Called by FillSubscriber when C++ engine publishes a fill.
         fill dict keys: trade_id, symbol, price_bps, quantity,
                         maker_order_id, taker_order_id, timestamp_ms
+        Returns the matched parent order_id if an active ManagedOrder was updated.
         """
         symbol = fill.get("symbol", "")
         qty    = fill.get("quantity", 0)
-        price  = fill.get("price_bps", 0)
+        matched_order_id: Optional[str] = None
+        new_status: Optional[str] = None
 
         # Find the managed order for this symbol
         with self._lock:
@@ -151,7 +179,14 @@ class OrderManager:
                                     symbol, managed.parent_id, managed.total_qty)
                     else:
                         managed.state = OrderState.PARTIALLY_FILLED
+                    matched_order_id = managed.parent_id
+                    new_status = managed.state.name
                     break
+
+        if self._db is not None and matched_order_id and new_status:
+            self._db.orders.update_status(matched_order_id, new_status)
+
+        return matched_order_id
 
         # NOTE: previously called self._on_fill(fill) here to "forward to
         # PnL tracker" — but main.py wires OrderManager's on_fill callback
@@ -231,11 +266,26 @@ class OrderManager:
         }
         msg = json.dumps(msg_dict)
 
+        slice_index = len(managed.child_orders)
         retries = 0
         while retries <= managed.max_retries:
             if self._zmq_send(msg):
                 managed.child_orders.append(msg_dict)
                 managed.state = OrderState.SENT
+                if self._db is not None:
+                    self._db.order_slices.insert(
+                        OrderSliceRecord(
+                            order_id=managed.parent_id,
+                            slice_index=slice_index,
+                            quantity=qty,
+                            price_bps=price_bps,
+                            order_type=order_type,
+                            dispatch_status="SENT",
+                            retry_count=retries,
+                            sent_at=utc_now_iso(),
+                        )
+                    )
+                    self._db.orders.update_status(managed.parent_id, OrderState.SENT.name)
                 logger.info(
                     "[%s] PUSH sent: side=%s qty=%d price=$%.2f (slice %d/%d)",
                     managed.symbol, managed.side, qty, price_bps / 10_000,
@@ -246,6 +296,24 @@ class OrderManager:
             time.sleep(0.1 * retries)   # Exponential back-off: 0.1s, 0.2s, 0.3s
 
         managed.state = OrderState.REJECTED
+        if self._db is not None:
+            self._db.order_slices.insert(
+                OrderSliceRecord(
+                    order_id=managed.parent_id,
+                    slice_index=slice_index,
+                    quantity=qty,
+                    price_bps=price_bps,
+                    order_type=order_type,
+                    dispatch_status="FAILED",
+                    retry_count=retries,
+                    sent_at=utc_now_iso(),
+                )
+            )
+            self._db.orders.update_status(
+                managed.parent_id,
+                OrderState.REJECTED.name,
+                rejection_reason=f"ZMQ send failed after {managed.max_retries} retries",
+            )
         logger.error("[%s] Failed to send after %d retries — order REJECTED",
                      managed.symbol, managed.max_retries)
 

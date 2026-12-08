@@ -13,6 +13,10 @@ FROM python:3.11-slim
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY requirements.txt .
 # apache-airflow is a heavy, unused dependency here (see README — the DAGs
@@ -23,6 +27,6 @@ RUN grep -v '^apache-airflow' requirements.txt > requirements.docker.txt \
     && pip install --no-cache-dir -r requirements.docker.txt
 
 COPY . .
-RUN chmod +x docker/entrypoint.sh
+RUN mkdir -p data/models signals_out && chmod +x docker/entrypoint.sh
 
 ENTRYPOINT ["docker/entrypoint.sh"]

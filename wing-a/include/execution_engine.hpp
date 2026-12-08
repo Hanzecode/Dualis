@@ -26,9 +26,7 @@
 //       ▼ on_trade callback
 //  RiskManager::on_trade()      post-trade position + PnL
 //       ▼
-//  ZMQ PUB tcp:5556 ──► React dashboard + Python PnL
-//       ▼
-//  PostgreSQL trades table
+//  ZMQ PUB tcp:5556 ──► React dashboard + Python PnL + SQLite trade store
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "book_router.hpp"
@@ -57,8 +55,6 @@ struct EngineConfig {
   std::string zmq_pull_endpoint; // PUSH/PULL orders in: "tcp://*:5557"
   std::string zmq_topic;         // PUB/SUB filter:      "signal"
   RiskLimits risk_limits;
-  std::string
-      pg_connection_string; // "host=localhost dbname=quantcore user=quant"
 
   // Starting mid-price per symbol for FlatOrderBook window initialisation
   // (bps). If missing for a symbol, FlatOrderBook centres at 10000 bps and
@@ -129,7 +125,6 @@ private:
   void on_trade(const Trade &trade,
                 const std::string &symbol); // taker_side in trade.taker_side
   void publish_fill(const Trade &trade, const std::string &symbol);
-  void persist_trade(const Trade &trade, const std::string &symbol);
 
   [[nodiscard]] std::string trade_to_json(const Trade &trade,
                                           const std::string &symbol) const;
@@ -312,8 +307,7 @@ inline void ExecutionEngine::on_trade(const Trade &trade,
   // taker_side now read directly from trade.taker_side — set in execute_fill()
   // which has the taker Order in hand. No more pending_taker_sides_ lookup.
   risk_.on_trade(trade, trade.our_side);   // Post-trade: OUR position + PnL update
-  publish_fill(trade, symbol);             // ZMQ PUB → Python dashboard
-  persist_trade(trade, symbol);            // TimescaleDB via PgPool
+  publish_fill(trade, symbol);             // ZMQ PUB → Python PnL + SQLite store
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -327,45 +321,6 @@ inline void ExecutionEngine::publish_fill(const Trade &trade,
   auto result =
       pub_socket_.send(zmq::buffer(payload), zmq::send_flags::dontwait);
   (void)result; // Fire and forget — dashboard may not be connected yet
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-//  PERSIST_TRADE  (libpqxx — uncomment when dependency is available)
-// ─────────────────────────────────────────────────────────────────────────────
-
-inline void ExecutionEngine::persist_trade(const Trade &trade,
-                                           const std::string &symbol) {
-  // #include <pqxx/pqxx>   ← add to top of file
-  // Install: apt install libpqxx-dev  OR  vcpkg install libpqxx
-  //
-  // IMPORTANT: In production use a connection POOL, not per-trade connections.
-  // Opening a pqxx::connection is ~5ms — completely unacceptable on the trade
-  // path. Pattern: create a pool of N connections at startup, acquire one here,
-  // release after commit.
-  //
-  // try {
-  //     pqxx::connection conn(config_.pg_connection_string);
-  //     pqxx::work txn(conn);
-  //     txn.exec_params(
-  //         R"(INSERT INTO trades
-  //            (trade_id, symbol, price_bps, quantity, maker_order_id,
-  //            taker_order_id, executed_at) VALUES ($1, $2, $3, $4, $5, $6,
-  //            NOW()) ON CONFLICT (trade_id) DO NOTHING)",
-  //         static_cast<int64_t>(trade.trade_id),
-  //         symbol,
-  //         trade.price_bps,
-  //         static_cast<int32_t>(trade.quantity),
-  //         static_cast<int64_t>(trade.maker_order_id),
-  //         static_cast<int64_t>(trade.taker_order_id)
-  //     );
-  //     txn.commit();   // RAII: auto-rollback if commit() never called
-  // } catch (const pqxx::sql_error& e) {
-  //     std::cerr << "[DB ERROR] " << e.what() << " query=" << e.query() <<
-  //     "\n";
-  // }
-
-  (void)trade;
-  (void)symbol;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

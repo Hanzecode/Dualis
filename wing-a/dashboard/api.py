@@ -6,7 +6,7 @@ The dashboard polls GET /api/snapshot every 2 seconds as the primary feed.
 All other endpoints are available for targeted fetches or future drill-downs.
 
 Dependencies:
-    pip install fastapi uvicorn psycopg2-binary
+    pip install fastapi uvicorn
 
 Run:
     uvicorn dashboard.api:app --reload --port 8000

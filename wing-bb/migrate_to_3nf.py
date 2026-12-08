@@ -84,16 +84,6 @@ TABLE_DDL: dict[str, str] = {
         PRIMARY KEY (obs_date, series_id),
         FOREIGN KEY (series_id) REFERENCES macro_series(series_id)
     )""",
-    "analyst_signals": """CREATE TABLE {table} (
-        id INTEGER PRIMARY KEY,
-        created_at TIMESTAMP,
-        ticker VARCHAR(10) NOT NULL,
-        direction VARCHAR(5) CHECK (direction IN ('long', 'short')),
-        conviction INTEGER CHECK (conviction BETWEEN 1 AND 5),
-        thesis TEXT,
-        expires_at TIMESTAMP,
-        FOREIGN KEY (ticker) REFERENCES securities(ticker)
-    )""",
     "model_training_runs": """CREATE TABLE {table} (
         run_id VARCHAR(36) PRIMARY KEY,
         trained_at TIMESTAMP,
@@ -204,10 +194,6 @@ def _populate_dimensions(conn) -> None:
             if ticker and sector:
                 ticker_sector.setdefault(ticker, sector)
 
-    # Retain tickers that may only appear in analyst_signals.
-    if _table_exists(conn, "analyst_signals") and "ticker" in _columns(conn, "analyst_signals"):
-        for (ticker,) in conn.execute("SELECT DISTINCT ticker FROM analyst_signals WHERE ticker IS NOT NULL"):
-            all_tickers.add(str(ticker).strip().upper())
     for ticker in all_tickers:
         ticker_sector.setdefault(ticker, "")
 
@@ -437,10 +423,8 @@ def migrate() -> Path:
             conn, "macro_indicators",
             ["obs_date", "available_date", "series_id", "value"],
         )
-        _rebuild_table(
-            conn, "analyst_signals",
-            ["id", "created_at", "ticker", "direction", "conviction", "thesis", "expires_at"],
-        )
+        if _table_exists(conn, "analyst_signals"):
+            conn.execute("DROP TABLE analyst_signals")
         _rebuild_table(
             conn, "model_training_runs",
             ["run_id", "trained_at", "training_sql", "training_rows", "dev_rows", "test_rows", "n_weeks", "date_min", "date_max", "best_experiment", "best_model_name", "baseline_cv_mae", "best_cv_mae", "tuned_cv_mae", "runner_up_model", "runner_up_cv_mae", "test_mae_log", "test_rmse_log", "test_r2_log", "test_mae_pe", "test_rmse_pe", "cv_time_s", "tune_time_s", "total_time_s"],
@@ -457,7 +441,6 @@ def migrate() -> Path:
             "CREATE INDEX IF NOT EXISTS idx_wm_ticker_week ON weekly_market (ticker, week_ending)",
             "CREATE INDEX IF NOT EXISTS idx_sec_ticker_available_period ON sec_fundamentals (ticker, available_date, period_end)",
             "CREATE INDEX IF NOT EXISTS idx_macro_series_available_obs ON macro_indicators (series_id, available_date, obs_date)",
-            "CREATE INDEX IF NOT EXISTS idx_signals_ticker_created ON analyst_signals (ticker, created_at)",
         ]
         for statement in index_sql:
             conn.execute(statement)

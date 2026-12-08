@@ -1,9 +1,9 @@
 # wing-a/docker/engine.Dockerfile — the C++ matching engine (quantcore)
 #
 # Multi-stage: the build stage has the full toolchain (cmake, g++, dev
-# headers for ZMQ/JSON/Postgres) and is ~1GB+; the runtime stage only has
-# the compiled binary plus the three shared libraries it links against at
-# runtime, so the final image is a small fraction of that.
+# headers for ZMQ/JSON) and is ~1GB+; the runtime stage only has
+# the compiled binary plus the runtime shared library it links against,
+# so the final image is a small fraction of that.
 #
 # Build from the wing-a/ directory as context:
 #   docker build -f docker/engine.Dockerfile -t dualis-engine .
@@ -20,7 +20,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libzmq3-dev \
         nlohmann-json3-dev \
-        libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # cppzmq (the C++ header bindings for libzmq) isn't reliably packaged by
@@ -49,7 +48,6 @@ ENV DEBIAN_FRONTEND=noninteractive
 # most of why this stage ends up so much smaller than the build stage.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libzmq5 \
-        libpq5 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/build/quantcore /usr/local/bin/quantcore

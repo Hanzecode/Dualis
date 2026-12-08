@@ -2,7 +2,7 @@
 
 Dualis is a paper-trading system built to mirror how a quantitative fund is structured internally: a **research and portfolio-construction layer** that decides *what* to trade, and a **matching-engine layer** that decides *how* to trade it. Rather than one monolithic script, it is split into two independently deployable services — **Wing B** (analytics and signal generation) and **Wing A** (portfolio construction and execution) — that communicate through a versioned file contract. Either wing can be developed, tested, or restarted without touching the other.
 
-It covers the stack end to end: **ML-based alpha modeling, a human-analyst override path, a multithreaded C++ matching engine with an O(1) array-based price book, ZeroMQ between the Python execution layer and the C++ engine, optional TimescaleDB persistence, and a live FastAPI + React monitoring dashboard.** It runs entirely on your machine — no cloud account is needed, and Docker is only used for the optional TimescaleDB.
+It covers the stack end to end: **ML-based alpha modeling with an interactive Streamlit ML training & diagnostics studio, a multithreaded C++ matching engine with an O(1) array-based price book, ZeroMQ between the Python execution layer and the C++ engine, mandatory 3NF SQLite trade-history persistence, and a live FastAPI + React monitoring dashboard.** It runs entirely on your machine — no cloud account or external database server is needed.
 
 ## Table of Contents
 - [Architecture Overview](#architecture-overview)
@@ -27,7 +27,7 @@ There are two service boundaries, and they use different transports on purpose:
 
 The two wings:
 
-- **Wing B (Python analytics + SQL views)** — point-in-time data ingestion (yfinance OHLCV + `SPY` benchmark, SEC EDGAR Company Facts XBRL filings, and FRED/ALFRED macro vintages), SQL views (`common/views.sql`) that assemble the training and scoring panels directly in the database, a walk-forward tuned valuation model (`analytics/valuation.py`), and a Streamlit app with a human-analyst signal publisher. Its only output to Wing A is trading signals in a strict JSON contract.
+- **Wing B (Python analytics + SQL views)** — point-in-time data ingestion (yfinance OHLCV + `SPY` benchmark, SEC EDGAR Company Facts XBRL filings, and FRED/ALFRED macro vintages), SQL views (`common/views.sql`) that assemble the training and scoring panels directly in the database, a walk-forward tuned valuation model (`analytics/valuation.py`), and an interactive Streamlit ML training & monitoring studio (`wing-bb/dashboard/app.py`). Its only output to Wing A is systematic trading signals in a strict JSON contract.
 - **Wing A (Python + C++ execution)** — ingests signals, sizes them into orders, runs them through a pre-trade risk gate, and hands them to a C++ matching engine. Portfolio logic stays in Python for iteration speed; matching and the second risk gate are C++.
 
 Wing A can be exercised without a live model by hand-writing signal files into the signal directory.
@@ -54,14 +54,13 @@ graph TD
         ETL["run_etl.py → etl/pipeline.py<br/>yfinance + SEC EDGAR + FRED/ALFRED → Domain Tables"]
         SQL["common/views.sql<br/>v_weekly_pit_panel → v_training_dataset / v_scoring_universe"]
         SCORE["run_score.py → scoring/scorer.py<br/>SQL-driven valuation model → alpha score<br/>(looped, ~every 30s)"]
-        ANALYST["dashboard/pages/5_signal_publisher.py<br/>human analyst UI (Streamlit)"]
-        DB[("SQLite / Postgres<br/>domain tables + analyst_signals")]
+        MLMON["dashboard/app.py<br/>ML training & diagnostics monitor (Streamlit)"]
+        DB[("SQLite / Postgres<br/>3NF domain + model_training_runs tables")]
         WRITER["common/signal_writer.py<br/>validate + serialize to contract"]
 
         ETL --> DB --> SQL --> SCORE
+        DB --> MLMON
         SCORE --> WRITER
-        ANALYST --> DB
-        ANALYST --> WRITER
     end
 
     SIGDIR[("wing-bb/signals_out/signals/*.json<br/>the contract")]
@@ -111,7 +110,7 @@ graph TD
         FILLSUB["gateway/fill_subscriber.py"]
         MAIN["main.py<br/>_on_fill_from_engine fan-out"]
         PNL["pnl/tracker.py<br/>positions, PnL, cash ledger"]
-        TS[("TimescaleDB<br/>optional")]
+        DB_A[("SQLite (3NF)<br/>mandatory trade history")]
         API["dashboard/api.py<br/>FastAPI, read-only GETs"]
         REACT["React dashboard<br/>polls /api/snapshot every 2s"]
 
@@ -119,7 +118,7 @@ graph TD
         MAIN --> OM
         MAIN --> PNL
         MAIN --> API
-        PNL -.-> TS
+        PNL --> DB_A
         API --> REACT
     end
 ```
@@ -130,7 +129,7 @@ graph TD
 
 ## Wing B: The Analytics & Signal Generation Core
 
-Wing B owns data processing and modeling. It blends **systematic, ML-driven signals** with **discretionary, human-driven signals** through the same publication path, so Wing A never needs to know which kind it is consuming — both arrive as the same `AlphaSignal` JSON.
+Wing B owns data processing, systematic ML modeling, and model-training observability. Every signal sent to Wing A is produced systematically by the ML scorer in the `AlphaSignal` JSON contract.
 
 ### 1. Data pipeline & SQL point-in-time layer
 
@@ -149,12 +148,12 @@ If live fetching fails, `fetch_prices` and `fetch_sec_quarterly_fundamentals` **
 `scoring/scorer.py` and `analytics/valuation.py` pull training and scoring data directly via SQL (`SELECT * FROM v_training_dataset ORDER BY week_ending, ticker` and `SELECT * FROM v_scoring_universe ORDER BY ticker`, with optional custom `training_sql` / `scoring_sql` overrides):
 
 - **Walk-forward model selection & tuning** — models `log_pe` (handling extreme right-skew in P/E ratios, converting back via `exp`) inside a leak-free `ColumnTransformer` + `Pipeline` (median imputation, standard scaling, one-hot `sector`). Evaluates five progressive feature sets (`A_baseline` to `E_add_liquidity`) across four candidates (`Baseline`, `Ridge`, `Random Forest`, `Gradient Boosting`) using date-grouped `TimeSeriesSplit` folds, tunes the winning architecture via `GridSearchCV` (`neg_mean_absolute_error`), and validates on a chronological 20% holdout split.
-- **Caching & explainability** — caches the fitted bundle (`MODEL_CACHE_DIR`, keyed by `(sql, row_count, max_week_ending)` so SQL or data edits invalidate automatically), and surfaces holdout metrics, CV results, permutation importance, and per-stock SHAP explanations in `dashboard/pages/4_valuation_model.py`.
+- **Caching & explainability** — caches the fitted bundle (`MODEL_CACHE_DIR`, keyed by SQL + content fingerprint so SQL or data edits invalidate automatically), logs normalized run metadata to `model_training_runs` / `model_run_features` / `model_run_parameters` / `model_run_details`, and surfaces the full ML lifecycle in `wing-bb/dashboard/`.
 - **Signal construction** — ranks each ticker's predicted `upside = fair_pe / pe_ratio - 1` cross-sectionally across the universe and maps ranks into `[-1.0, +1.0]`, routing every signal through `common/signal_writer.py`.
 
-### 3. Human-in-the-loop: the analyst signal bridge
+### 3. ML Training & Monitoring Dashboard
 
-`dashboard/pages/5_signal_publisher.py` (part of the Streamlit app, `streamlit run wing-bb/dashboard/app.py`) lets an analyst inject a discretionary idea into the same path the model uses: ticker, direction, conviction (mapped to `confidence`), and a written thesis. The thesis is stored in the `analyst_signals` table (SQLite locally) as an audit trail, then written through `signal_writer.py` like any other signal. Wing A picks it up on its next poll.
+`streamlit run wing-bb/dashboard/app.py` launches an interactive monitoring studio dedicated to Wing B's ML training pipeline: walk-forward fold timelines, dataset funnel & feature drift checks, model × feature ablation heatmaps, `GridSearchCV` hyperparameter curves, out-of-sample holdout calibration & residual diagnostics, global permutation importance + per-stock SHAP explanations, systematic signal output status, and the 3NF `model_training_runs` registry with an interactive SQL training lab.
 
 ### 4. Scheduling
 
@@ -240,7 +239,7 @@ The C++ side also tracks positions and realised PnL from fills (`on_trade`, usin
 ### 5. Fills, PnL, and the live dashboard
 
 - **Fill return path** — the engine publishes each fill as `fills {json}` on a PUB socket. `gateway/fill_subscriber.py` receives it and `main.py` fans it out to the order manager, the PnL tracker, and the dashboard state.
-- **`pnl/tracker.py`** — keeps positions (VWAP cost basis), realised and unrealised PnL, and a **synthetic cash ledger**: it starts at `STARTING_CASH_USD` (default $50,000), is debited on our buys and credited on our sells, and `equity = cash + marked positions`. Fills and positions are persisted to TimescaleDB if it is reachable; otherwise it logs the failure and carries on.
+- **`pnl/tracker.py`** — keeps positions (VWAP cost basis), realised and unrealised PnL, and a **synthetic cash ledger**: it starts at `STARTING_CASH_USD` (default $50,000), is debited on our buys and credited on our sells, and `equity = cash + marked positions`. Fills, positions, and PnL snapshots are persisted atomically to Wing A's mandatory 3NF SQLite database (`wing-a/db/schema.sql`, `wing-a/db/views.sql`, default `wing-a/data/wing_a_trades.db`), alongside signals, orders, TWAP slices, and circuit-breaker events.
 - **Dashboard** — `dashboard/api.py` is a **read-only** FastAPI app (GET endpoints only, port 8000) and the React app (Vite, port 3000) polls `/api/snapshot` every 2 s through a Zustand store. The Overview screen shows headline metrics (session PnL, open orders, drawdown), a top-of-book **order book** panel, a **risk** panel rendering each limit as a utilisation bar, a **PnL** panel (session / realised / unrealised, cash and equity, intraday chart), and a scrolling **fill feed**. Every panel is labelled with the backend file that produces its data. If the API is unreachable, the dashboard shows an error banner — it never falls back to mock data — and metrics that aren't implemented (portfolio β, ZMQ latency) show "—" rather than an invented number. It is a monitoring tool: there are no controls for cancelling orders or changing limits.
 
 ---
@@ -251,7 +250,7 @@ Nothing is required to run the system directly on your machine (see Getting Star
 
 ### Run everything in containers (Docker Compose)
 
-The root `docker-compose.yml` runs the whole stack — the C++ engine, Wing A's Python process (including the dashboard API on port 8000), Wing B's ETL-then-score loop, the React dashboard, and TimescaleDB:
+The root `docker-compose.yml` runs the whole stack — the C++ engine, Wing A's Python process (including its mandatory SQLite store and the dashboard API on port 8000), Wing A's React dashboard (port 3000), Wing B's isolated 3NF PostgreSQL container (`wing-b-db`, port 5435), Wing B's ETL-then-score loop (`wing-b`), and Wing B's Streamlit ML Training & Monitoring Studio (`wing-b-dashboard`, port 8501):
 
 ```bash
 docker compose up --build
@@ -262,7 +261,7 @@ docker compose up --build
 - Secrets are read from the existing `wing-a/.env` and `wing-bb/.env`; they are not baked into any image.
 - The React dashboard is the `frontend` container: nginx serves the built app and forwards `/api/*` to Wing A, so the browser only talks to one address — open **http://localhost:3000** (`FRONTEND_PORT=3100 docker compose up` to use another port; `npm run dev` also wants 3000, so stop one of them). Your Alpaca free plan allows one live stream per account, so only one running copy of Wing A (this stack *or* a cloud deployment) can receive prices at a time; the second shows the gateway as DOWN and logs `connection limit exceeded`.
 
-To run only the database (for persistence while running everything else directly): `docker compose up -d timescaledb`, then `psql postgresql://quant:quant@localhost:5434/quantcore -f wing-a/db/schema.sql`. Persistence happens in Python (`PnLTracker`); the C++ `persist_trade()` / `pg_pool.hpp` path is not wired up.
+Wing A persists its SQLite trade-history database on the `wing_a_data` volume (`/app/data/wing_a_trades.db`), and locally in `wing-a/data/wing_a_trades.db` (`WING_A_DB_PATH`). Wing B's database runs in an isolated PostgreSQL 16 container (`wing-b-db`, built from `wing-bb/docker/db.Dockerfile` + `wing-bb/db/init.sql`, persisted on `wing_b_db_data`) on a dedicated `wing_b_net` bridge network — Wing A (`wing_a_net`) has no network route to `wing-b-db`, enforcing the file-contract boundary via the `signals` volume. To run only Wing B's containerized database while running scripts on the host: `docker compose up -d wing-b-db` and export `DATABASE_URL=postgresql+psycopg2://wingb:wingb@localhost:5435/wingb_analytics`.
 
 ### Deploy to AWS (Terraform + Ansible)
 
@@ -300,7 +299,7 @@ Create two `.env` files (both git-ignored):
 
 Optional overrides: `STARTING_CASH_USD`, `DATABASE_URL`, `ALLOW_SYNTHETIC_DATA`, `SEC_USER_AGENT`, `HISTORY_PERIOD`.
 
-The C++ engine needs libzmq, cppzmq, nlohmann-json and the PostgreSQL client libraries (`brew install zeromq cppzmq nlohmann-json`), plus a C++20 compiler.
+The C++ engine needs libzmq, cppzmq, and nlohmann-json (`brew install zeromq cppzmq nlohmann-json`), plus a C++20 compiler.
 
 ### 1. Build the C++ engine
 ```bash
@@ -334,7 +333,7 @@ cd wing-a/dashboard
 npm install && npm run dev      # http://localhost:3000
 ```
 
-### Optional: Wing B analyst UI
+### Optional: Wing B ML Training & Monitoring UI
 ```bash
 streamlit run wing-bb/dashboard/app.py
 ```
@@ -361,4 +360,4 @@ Listed so they aren't a surprise:
 - **Fills depend on the market crossing our price.** There is no external liquidity, and a limit priced at the mid can sit unfilled.
 - **Self-trades aren't modelled.** If an incoming order matches one of our own resting orders, the trade is recorded from the taker's side only.
 - **The order-book panel is top-of-book only.** Full depth lives in the C++ engine and isn't exposed to the Python process.
-- **Persistence lives in Python only** (see Optional Infrastructure), and the C++ logger's fallback writes to stderr rather than a log file.
+- **Persistence lives in Python only** (via Wing A's mandatory SQLite store), and the C++ logger's fallback writes to stderr rather than a log file.

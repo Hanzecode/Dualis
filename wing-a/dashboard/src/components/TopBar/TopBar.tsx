@@ -10,7 +10,7 @@ const TAB_TITLES: Record<string, string> = {
   pushpull: 'Push / Pull Receiver',
   fills: 'Fill Subscriber',
   pnl: 'PnL Tracker',
-  pgpool: 'PG Connection Pool',
+  sqlite: 'SQLite Trade Store',
 };
 
 const TAB_FILES: Record<string, string> = {
@@ -21,7 +21,7 @@ const TAB_FILES: Record<string, string> = {
   pushpull: 'push_pull_receiver.hpp',
   fills: 'fill_subscriber.py',
   pnl: 'tracker.py',
-  pgpool: 'pg_pool.hpp',
+  sqlite: 'db/store.py',
 };
 
 export const TopBar: React.FC = () => {

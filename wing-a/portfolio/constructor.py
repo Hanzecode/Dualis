@@ -36,11 +36,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class Order:
-    symbol:      str
-    side:        str          # "BUY" or "SELL"
-    order_type:  str          # "LIMIT" or "MARKET"
-    quantity:    int          # shares (always positive)
-    price_bps:   int          # 0 for MARKET orders
+    symbol:        str
+    side:          str          # "BUY" or "SELL"
+    order_type:    str          # "LIMIT" or "MARKET"
+    quantity:      int          # shares (always positive)
+    price_bps:     int          # 0 for MARKET orders
+    signal_id:     Optional[str] = None
+    mid_price_bps: Optional[int] = None
 
     def to_zmq_dict(self) -> dict:
         """Serialise to the exact JSON format push_pull_receiver.hpp parses."""
@@ -147,6 +149,8 @@ class PortfolioConstructor:
             order_type=order_type,
             quantity=min(abs_delta, self._cfg.risk.max_order_size),
             price_bps=price_bps,
+            signal_id=signal.signal_id,
+            mid_price_bps=mid_bps,
         )
 
         logger.info(

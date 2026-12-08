@@ -3,22 +3,27 @@
 #  PNL TRACKER
 #  Receives fills from FillSubscriber.
 #  Maintains running positions and PnL (realised + unrealised).
-#  Persists every fill and position update to TimescaleDB.
-#  Sends PnL feedback to Wing B's PostgreSQL (for model retraining).
+#  Persists every fill, position update, and PnL snapshot to Wing A's
+#  mandatory SQLite 3NF database.
 #  Notifies RiskGate and PortfolioConstructor of position changes.
 # ─────────────────────────────────────────────────────────────────────────────
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import time
+from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 
-import psycopg2                        # pip install psycopg2-binary
-import psycopg2.extras
-
 from config.settings import Settings, settings as default_settings
+from db.models import (
+    PnLSnapshotRecord,
+    PositionRecord,
+    TradeRecord,
+    ms_to_utc_iso,
+    utc_now_iso,
+)
+from db.store import TradeDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +90,7 @@ class PositionState:
 
 class PnLTracker:
     """
-    Stateful position and PnL book.
-    Called from FillSubscriber's thread — uses no locks because CPython's
-    GIL protects dict operations. For true multi-threaded safety, add a Lock.
+    Stateful position and PnL book backed by mandatory SQLite persistence.
     """
 
     def __init__(
@@ -95,14 +98,20 @@ class PnLTracker:
         on_position_update: Callable[[str, int, int], None],  # (symbol, net_qty, avg_cost_bps)
         on_pnl_update: Callable[[str, float, float], None],   # (symbol, realised_usd, unrealised_usd)
         cfg: Settings = default_settings,
+        db: Optional[TradeDatabase] = None,
     ):
         self._on_position_update = on_position_update   # → PortfolioConstructor + RiskGate
-        self._on_pnl_update = on_pnl_update             # → Dashboard / Wing B feedback
+        self._on_pnl_update = on_pnl_update             # → Dashboard
         self._cfg = cfg
+
+        # Mandatory SQLite persistence — fail loudly if DB initialization fails.
+        self._db: TradeDatabase = db if db is not None else TradeDatabase(cfg)
+        self._session_id: str = self._db.ensure_session(cfg)
 
         self._positions: Dict[str, PositionState] = {
             sym: PositionState(symbol=sym) for sym in cfg.symbols
         }
+        self._last_snapshot_ts: Dict[str, float] = {}
 
         # Synthetic cash ledger — not backed by any real account. Starts at
         # cfg.starting_cash_usd and moves only in on_fill(): a BUY fill debits
@@ -110,20 +119,27 @@ class PnLTracker:
         # the accounting; PositionState above is the "holdings" half.
         self._cash_usd: float = cfg.starting_cash_usd
 
-        # TimescaleDB connection for persistence
-        self._db_conn: Optional[psycopg2.extensions.connection] = None
-        self._connect_db()
+    @property
+    def db(self) -> TradeDatabase:
+        return self._db
 
-    def on_fill(self, fill: dict) -> None:
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    def on_fill(self, fill: dict, order_id: Optional[str] = None) -> None:
         """
         Called by FillSubscriber for every confirmed fill from C++ engine.
-        Updates position, computes PnL, persists to DB, notifies callbacks.
+        Updates position, computes PnL, persists atomically to SQLite,
+        and notifies downstream callbacks.
         """
-        symbol        = fill["symbol"]
-        qty           = int(fill["quantity"])
+        symbol         = fill["symbol"]
+        qty            = int(fill["quantity"])
         fill_price_bps = int(fill["price_bps"])
-        trade_id      = int(fill["trade_id"])
-        timestamp_ms  = int(fill["timestamp_ms"])
+        trade_id       = int(fill["trade_id"])
+        timestamp_ms   = int(fill["timestamp_ms"])
+        maker_order_id = fill.get("maker_order_id")
+        taker_order_id = fill.get("taker_order_id")
 
         if symbol not in self._positions:
             logger.warning("Fill for unknown symbol %s — skipping", symbol)
@@ -136,13 +152,13 @@ class PnLTracker:
         # synthetic market order that crosses our resting limit, i.e. the
         # opposite of what we did. Missing key defaults to BUY (old payloads).
         side = fill.get("our_side", "BUY")
+        taker_side = fill.get("taker_side") or ("SELL" if side == "BUY" else "BUY")
+
         realised_bps = pos.apply_fill(side, qty, fill_price_bps)
         realised_usd = realised_bps / 10_000.0
         unrealised_usd = pos.unrealised_pnl_bps / 10_000.0
 
-        # Cash ledger: a BUY spends cash, a SELL raises it. Purely synthetic —
-        # see Settings.starting_cash_usd — but it now moves the same direction
-        # a real brokerage account would.
+        # Cash ledger: a BUY spends cash, a SELL raises it.
         fill_notional_usd = qty * (fill_price_bps / 10_000.0)
         self._cash_usd += -fill_notional_usd if side == "BUY" else fill_notional_usd
 
@@ -152,24 +168,75 @@ class PnLTracker:
             realised_usd, pos.net_quantity, self._cash_usd
         )
 
-        # Persist to TimescaleDB
-        self._persist_fill(trade_id, symbol, fill_price_bps, qty, timestamp_ms, realised_usd)
-        self._persist_position(pos)
+        # Persist trade, updated position, and PnL snapshot atomically to SQLite
+        now_iso = utc_now_iso()
+        executed_iso = ms_to_utc_iso(timestamp_ms)
+        trade_record = TradeRecord(
+            session_id=self._session_id,
+            order_id=order_id,
+            symbol=symbol,
+            engine_trade_id=trade_id,
+            maker_order_id=int(maker_order_id) if maker_order_id is not None else None,
+            taker_order_id=int(taker_order_id) if taker_order_id is not None else None,
+            our_side=side,
+            taker_side=taker_side,
+            price_bps=fill_price_bps,
+            quantity=qty,
+            realised_pnl_bps=realised_bps,
+            executed_at=executed_iso,
+            recorded_at=now_iso,
+        )
+        pos_record = self._to_position_record(pos, now_iso)
+        snapshot_record = PnLSnapshotRecord(
+            session_id=self._session_id,
+            symbol=symbol,
+            net_quantity=pos.net_quantity,
+            mid_price_bps=pos.last_price_bps or fill_price_bps,
+            realised_pnl_bps=pos.realised_pnl_bps,
+            unrealised_pnl_bps=pos.unrealised_pnl_bps,
+            snapshot_at=now_iso,
+        )
+        self._db.record_fill_and_position(trade_record, pos_record, snapshot_record)
+        self._last_snapshot_ts[symbol] = time.monotonic()
 
         # Notify downstream
         self._on_position_update(symbol, pos.net_quantity, pos.avg_cost_bps)
         self._on_pnl_update(symbol, realised_usd, unrealised_usd)
 
     def on_market_price(self, symbol: str, mid_bps: int) -> None:
-        """Mark-to-market all positions at current price."""
-        if symbol in self._positions:
-            pos = self._positions[symbol]
-            pos.mark_to_market(mid_bps)
-            self._on_pnl_update(
-                symbol,
-                pos.realised_pnl_bps / 10_000.0,
-                pos.unrealised_pnl_bps / 10_000.0,
+        """Mark-to-market all positions at current price and periodically snapshot."""
+        if symbol not in self._positions:
+            return
+        pos = self._positions[symbol]
+        pos.mark_to_market(mid_bps)
+        self._on_pnl_update(
+            symbol,
+            pos.realised_pnl_bps / 10_000.0,
+            pos.unrealised_pnl_bps / 10_000.0,
+        )
+
+        interval = self._cfg.db.pnl_snapshot_interval_s
+        now_mono = time.monotonic()
+        last_ts = self._last_snapshot_ts.get(symbol, 0.0)
+        if (
+            interval > 0
+            and (now_mono - last_ts) >= interval
+            and (pos.net_quantity != 0 or pos.realised_pnl_bps != 0)
+        ):
+            now_iso = utc_now_iso()
+            self._db.positions.upsert(self._to_position_record(pos, now_iso))
+            self._db.pnl_snapshots.insert(
+                PnLSnapshotRecord(
+                    session_id=self._session_id,
+                    symbol=symbol,
+                    net_quantity=pos.net_quantity,
+                    mid_price_bps=mid_bps,
+                    realised_pnl_bps=pos.realised_pnl_bps,
+                    unrealised_pnl_bps=pos.unrealised_pnl_bps,
+                    snapshot_at=now_iso,
+                )
             )
+            self._last_snapshot_ts[symbol] = now_mono
 
     def total_pnl_usd(self) -> float:
         return sum(p.total_pnl_usd for p in self._positions.values())
@@ -195,59 +262,14 @@ class PnLTracker:
         )
         return self._cash_usd + market_value
 
-    # ── Database ──────────────────────────────────────────────────────────────
-
-    def _connect_db(self) -> None:
-        try:
-            self._db_conn = psycopg2.connect(self._cfg.db.timescale_url)
-            self._db_conn.autocommit = False
-            logger.info("PnLTracker connected to TimescaleDB")
-        except Exception as e:
-            logger.error("PnLTracker DB connect failed: %s — running without persistence", e)
-            self._db_conn = None
-
-    def _persist_fill(self, trade_id: int, symbol: str, price_bps: int,
-                      qty: int, timestamp_ms: int, realised_usd: float) -> None:
-        if self._db_conn is None:
-            return
-        try:
-            with self._db_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO trades
-                        (trade_id, symbol, price_bps, quantity, realised_pnl_usd, executed_at)
-                    VALUES (%s, %s, %s, %s, %s, to_timestamp(%s / 1000.0))
-                    ON CONFLICT (trade_id, executed_at) DO NOTHING
-                    """,
-                    (trade_id, symbol, price_bps, qty, realised_usd, timestamp_ms)
-                )
-            self._db_conn.commit()
-        except Exception as e:
-            logger.error("PnLTracker fill persist error: %s", e)
-            self._db_conn.rollback()
-
-    def _persist_position(self, pos: PositionState) -> None:
-        if self._db_conn is None:
-            return
-        try:
-            with self._db_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO positions
-                        (symbol, net_quantity, avg_cost_bps,
-                         realised_pnl_bps, unrealised_pnl_bps, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, NOW())
-                    ON CONFLICT (symbol) DO UPDATE SET
-                        net_quantity      = EXCLUDED.net_quantity,
-                        avg_cost_bps      = EXCLUDED.avg_cost_bps,
-                        realised_pnl_bps  = EXCLUDED.realised_pnl_bps,
-                        unrealised_pnl_bps = EXCLUDED.unrealised_pnl_bps,
-                        updated_at        = NOW()
-                    """,
-                    (pos.symbol, pos.net_quantity, pos.avg_cost_bps,
-                     pos.realised_pnl_bps, pos.unrealised_pnl_bps)
-                )
-            self._db_conn.commit()
-        except Exception as e:
-            logger.error("PnLTracker position persist error: %s", e)
-            self._db_conn.rollback()
+    def _to_position_record(self, pos: PositionState, updated_at: str) -> PositionRecord:
+        return PositionRecord(
+            session_id=self._session_id,
+            symbol=pos.symbol,
+            net_quantity=pos.net_quantity,
+            avg_cost_bps=pos.avg_cost_bps,
+            realised_pnl_bps=pos.realised_pnl_bps,
+            unrealised_pnl_bps=pos.unrealised_pnl_bps,
+            last_price_bps=pos.last_price_bps,
+            updated_at=updated_at,
+        )

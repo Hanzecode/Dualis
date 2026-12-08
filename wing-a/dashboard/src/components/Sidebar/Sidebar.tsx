@@ -29,7 +29,7 @@ const NAV_SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { id: 'fills', label: 'Fill subscriber', icon: '✓', file: 'fill_subscriber.py' },
       { id: 'pnl', label: 'PnL tracker', icon: '↗', file: 'tracker.py' },
-      { id: 'pgpool', label: 'PG pool', icon: '⬡', file: 'pg_pool.hpp' },
+      { id: 'sqlite', label: 'SQLite DB', icon: '⬡', file: 'db/store.py' },
     ],
   },
 ];

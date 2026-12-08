@@ -40,6 +40,8 @@ def fresh_settings():
     s.signals.max_signal_age_s      = 300
     s.portfolio.min_order_shares    = 1
     s.portfolio.target_annual_vol   = 0.15
+    s.db.sqlite_path                = ":memory:"
+    s.db.pnl_snapshot_interval_s    = 60.0
     return s
 
 
@@ -393,13 +395,11 @@ class TestPnLTracker:
         from pnl.tracker import PnLTracker
         pos_updates: List = []
         pnl_updates: List = []
-        # Patch psycopg2 so we don't need a real DB
-        with patch("psycopg2.connect", side_effect=Exception("no db in test")):
-            tracker = PnLTracker(
-                on_position_update=lambda s, q, c: pos_updates.append((s, q, c)),
-                on_pnl_update=lambda s, r, u: pnl_updates.append((s, r, u)),
-                cfg=fresh_settings(),
-            )
+        tracker = PnLTracker(
+            on_position_update=lambda s, q, c: pos_updates.append((s, q, c)),
+            on_pnl_update=lambda s, r, u: pnl_updates.append((s, r, u)),
+            cfg=fresh_settings(),
+        )
         return tracker, pos_updates, pnl_updates
 
     def test_cash_and_position_follow_our_side_not_taker_side(self):

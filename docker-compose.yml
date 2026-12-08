@@ -1,57 +1,40 @@
 # docker-compose.yml — the full containerized Dualis stack.
 #
-# This is separate from wing-a/docker-compose.yml, which only ever ran
-# TimescaleDB (see that file's own header, and README.md's "Optional
-# Infrastructure" section) — everything else was run directly on the host.
-# This file containerizes the actual application: the C++ engine, Wing A's
-# Python process, and Wing B's ETL+scoring loop, all four services wired
-# together the same way they already talk to each other outside Docker —
-# ZeroMQ between the engine and Wing A, a shared signal directory between
-# Wing B and Wing A, TimescaleDB for persistence.
+# Network & Storage Isolation:
+#   - Wing A (`engine`, `wing-a`, `frontend`) runs on `wing_a_net` and persists
+#     execution history in Wing A's mandatory local SQLite store (`wing_a_data`).
+#   - Wing B (`wing-b-db`, `wing-b`, `wing-b-dashboard`) runs on `wing_b_net`
+#     with its own isolated 3NF PostgreSQL container (`wing-b-db`, persisted in
+#     `wing_b_db_data`). Wing A has zero network path to `wing-b-db`.
+#   - The ONLY bridge between the two wings is the shared `signals` volume
+#     (Wing B writes systematic AlphaSignal JSON files; Wing A polls them).
 #
-# The React dashboard is the `frontend` service: nginx serves the built app
-# and forwards /api/* to wing-a, so the browser only ever talks to one
-# address — open http://localhost:3000 (change with FRONTEND_PORT=...).
-# `npm run dev` in wing-a/dashboard still works separately for development,
-# but both want port 3000, so stop one or set FRONTEND_PORT.
+# Endpoints:
+#   - Wing A Execution Dashboard (React/nginx): http://localhost:3000  (FRONTEND_PORT)
+#   - Wing A FastAPI Snapshot API:              http://localhost:8000
+#   - Wing B ML Training & Monitoring Studio:   http://localhost:8501  (WING_B_DASHBOARD_PORT)
+#   - Wing B PostgreSQL (host debug access):    localhost:5435         (WING_B_DB_PORT)
 #
 # Usage:
-#   docker compose up --build       # build + start everything
-#   docker compose logs -f wing-a   # tail one service
-#   docker compose down -v          # stop and wipe the timescaledb volume
+#   docker compose up --build          # build + start everything
+#   docker compose up -d wing-b-db     # start only Wing B's isolated Postgres DB
+#   docker compose logs -f wing-b      # tail one service
+#   docker compose down -v             # stop and wipe persisted volumes
 
 services:
 
-  # ── TimescaleDB — same service wing-a/docker-compose.yml documents as
-  # optional for a non-Docker run; here it's just another container on the
-  # same network as everything else. ─────────────────────────────────────
-  timescaledb:
-    image: timescale/timescaledb:latest-pg16
-    environment:
-      POSTGRES_USER: quant
-      POSTGRES_PASSWORD: quant
-      POSTGRES_DB: quantcore
-    ports:
-      - "5434:5432"          # host access for psql, same port as before
-    volumes:
-      - timescaledb_data:/var/lib/postgresql/data
-      - ./wing-a/db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U quant -d quantcore"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  # ── The C++ matching engine ──────────────────────────────────────────────
+  # ── The C++ matching engine (Wing A network only) ────────────────────────
   engine:
     build:
       context: ./wing-a
       dockerfile: docker/engine.Dockerfile
+    networks:
+      - wing_a_net
     ports:
       - "5556:5556"   # PUB — fills out (host access for debugging)
       - "5557:5557"   # PULL — orders + market depth in
 
-  # ── Wing A: Python order sizing, risk gate, TWAP, and the dashboard API ──
+  # ── Wing A: Python order sizing, risk gate, TWAP, SQLite store, API ──────
   wing-a:
     build:
       context: ./wing-a
@@ -59,43 +42,111 @@ services:
     depends_on:
       engine:
         condition: service_started
-      timescaledb:
-        condition: service_healthy
+    networks:
+      - wing_a_net
     env_file:
       - ./wing-a/.env      # ALPACA_API_KEY / ALPACA_SECRET_KEY
     environment:
       ZMQ_ENGINE_HOST: engine                                        # see config/settings.py
-      TIMESCALE_URL: postgresql://quant:quant@timescaledb:5432/quantcore
+      WING_A_DB_PATH: /app/data/wing_a_trades.db                     # mandatory SQLite trade history
       LOCAL_SIGNAL_DIR: /data/signals   # note the /signals suffix — see wing-b's LOCAL_SIGNAL_DIR below
     volumes:
       - signals:/data
+      - wing_a_data:/app/data
     ports:
       - "8000:8000"   # FastAPI dashboard API — point the host-run React dashboard here
 
-  # ── The React dashboard, served by nginx (wing-a/dashboard/Dockerfile) ───
+  # ── Wing A React dashboard, served by nginx (wing-a/dashboard/Dockerfile) ─
   frontend:
     build:
       context: ./wing-a/dashboard
     depends_on:
       - wing-a
+    networks:
+      - wing_a_net
     ports:
       - "${FRONTEND_PORT:-3000}:80"
+
+  # ── Wing B Database: isolated 3NF PostgreSQL container (Wing B net only) ─
+  wing-b-db:
+    build:
+      context: ./wing-bb
+      dockerfile: docker/db.Dockerfile
+    networks:
+      - wing_b_net
+    environment:
+      POSTGRES_USER: ${WING_B_DB_USER:-wingb}
+      POSTGRES_PASSWORD: ${WING_B_DB_PASSWORD:-wingb}
+      POSTGRES_DB: ${WING_B_DB_NAME:-wingb_analytics}
+    volumes:
+      - wing_b_db_data:/var/lib/postgresql/data
+    ports:
+      - "${WING_B_DB_PORT:-5435}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${WING_B_DB_USER:-wingb} -d ${WING_B_DB_NAME:-wingb_analytics}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   # ── Wing B: ETL once, then score on a loop (docker/entrypoint.sh) ────────
   wing-b:
     build:
       context: ./wing-bb
       dockerfile: docker/python.Dockerfile
+    depends_on:
+      wing-b-db:
+        condition: service_healthy
+    networks:
+      - wing_b_net
     env_file:
       - ./wing-bb/.env     # FRED_API_KEY
     environment:
+      DATABASE_URL: postgresql+psycopg2://${WING_B_DB_USER:-wingb}:${WING_B_DB_PASSWORD:-wingb}@wing-b-db:5432/${WING_B_DB_NAME:-wingb_analytics}
       LOCAL_SIGNAL_DIR: /data          # signal_writer.py appends "signals/<source>/..." itself
+      MODEL_CACHE_DIR: /app/data/models
       SCORE_INTERVAL_S: "30"
       ALLOW_SYNTHETIC_DATA: "false"    # same "fail loudly, don't fake data" default as local runs
     volumes:
       - signals:/data
+      - wing_b_models:/app/data/models
+
+  # ── Wing B Streamlit ML Training & Monitoring Studio ─────────────────────
+  wing-b-dashboard:
+    build:
+      context: ./wing-bb
+      dockerfile: docker/python.Dockerfile
+    entrypoint:
+      - streamlit
+      - run
+      - dashboard/app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    depends_on:
+      wing-b-db:
+        condition: service_healthy
+    networks:
+      - wing_b_net
+    env_file:
+      - ./wing-bb/.env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${WING_B_DB_USER:-wingb}:${WING_B_DB_PASSWORD:-wingb}@wing-b-db:5432/${WING_B_DB_NAME:-wingb_analytics}
+      LOCAL_SIGNAL_DIR: /data
+      MODEL_CACHE_DIR: /app/data/models
+    volumes:
+      - signals:/data
+      - wing_b_models:/app/data/models
+    ports:
+      - "${WING_B_DASHBOARD_PORT:-8501}:8501"
+
+networks:
+  wing_a_net:
+    driver: bridge
+  wing_b_net:
+    driver: bridge
 
 volumes:
-  timescaledb_data:
-  signals:      # shared between wing-b (writer) and wing-a (poller) — the same
-                # file-based contract these two processes already use outside Docker
+  wing_a_data:     # persists Wing A's mandatory SQLite database across container restarts
+  wing_b_db_data:  # persists Wing B's isolated 3NF PostgreSQL database
+  wing_b_models:   # shares cached valuation_bundle.joblib between wing-b and wing-b-dashboard
+  signals:         # shared between wing-b (writer) and wing-a (poller)

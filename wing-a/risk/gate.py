@@ -62,9 +62,11 @@ class RiskGate:
         on_approved: Callable[[Order], None],
         cfg: Settings = default_settings,
         on_halt: Optional[Callable[[], None]] = None,   # NEW: called once when breaker fires
+        on_rejected: Optional[Callable[[Order, RejectionReason, str], None]] = None,
     ):
         self._on_approved = on_approved   # → OrderManager
         self._on_halt = on_halt           # → WingA._on_halt() — triggers post-mortem
+        self._on_rejected = on_rejected
         self._cfg = cfg
 
         self._lock = threading.Lock()
@@ -94,6 +96,11 @@ class RiskGate:
         else:
             logger.warning("[%s] Risk gate REJECTED (%s): %s",
                            order.symbol, result.reason.name, result.message)
+            if self._on_rejected:
+                try:
+                    self._on_rejected(order, result.reason, result.message)
+                except Exception as e:
+                    logger.error("on_rejected callback error: %s", e)
 
     def on_fill(self, symbol: str, side: str, qty: int,
                 price_usd: float, realised_pnl_usd: float) -> None:

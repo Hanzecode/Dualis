@@ -1,12 +1,9 @@
 """
-common/signal_writer.py — writes signals to local disk in the EXACT format
-Wing A's ingestor.py expects.
+common/signal_writer.py — writes systematic ML signals to local disk in the
+EXACT format Wing A's ingestor.py expects.
 
-This is the single shared 'emit' path. BOTH producers use it:
-  - the ML scorer  (scoring/scorer.py)
-  - the analyst publisher (dashboard page 5, via signal_bridge.py)
-
-Wing A's ingestor polls this directory and validates the JSON and emits an AlphaSignal.
+This is the emit path used by the ML scorer (scoring/scorer.py).
+Wing A's ingestor polls this directory, validates the JSON, and emits an AlphaSignal.
 
 CONTRACT (must match ingestor.py exactly):
   {
@@ -64,7 +61,7 @@ def build_signal_dict(
 def write_signal(signal_dict: dict, source: str = "model") -> str:
     """Write ONE signal to local disk.
 
-    source ('model' or 'analyst') is encoded in the folder path, not
+    source (default 'model') is encoded in the folder path, not
     the JSON body — the body must stay exactly the contract.
 
     Returns the local path written.

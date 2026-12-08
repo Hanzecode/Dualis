@@ -72,10 +72,6 @@ EngineConfig build_config() {
     cfg.risk_limits.max_loss_bps             = 10000000;  // Halt at -$1k
     cfg.risk_limits.max_concentration        = 0.40;
 
-    // ── PostgreSQL ─────────────────────────────────────────────────────────
-    cfg.pg_connection_string =
-        "host=localhost port=5434 dbname=quantcore user=quant password=quant";
-
     // ── Initial mid-prices for FlatOrderBook windows ───────────────────────
     // price_bps = price_dollars × 10000
     cfg.initial_prices_bps["AAPL"] = 1890000;   // $189.00

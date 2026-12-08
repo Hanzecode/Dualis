@@ -1,160 +1,176 @@
--- wing_a/db/schema.sql
+-- wing-a/db/schema.sql
 -- ─────────────────────────────────────────────────────────────────────────────
---  WING A DATABASE SCHEMA
---  Target: TimescaleDB (PostgreSQL extension)
---  Run once at setup: psql -U quant -d quantcore -f schema.sql
+--  WING A DATABASE SCHEMA (SQLite, Third Normal Form)
 --
---  Three tables:
---    trades     — every fill from the C++ matching engine (time-series)
---    positions  — current net position per symbol (upserted on each fill)
---    pnl        — rolling PnL snapshots for dashboard history
+--  Purpose: Mandatory local persistence for Wing A's trading lifecycle so
+--  every signal, order decision, TWAP slice, fill, position update, PnL
+--  curve point, and circuit-breaker halt can be audited and analysed later.
+--
+--  3NF Design Summary:
+--    1. instruments            — Symbol reference dimension (no repeating symbol attrs).
+--    2. trading_sessions       — One row per Wing A run; owns session-level config.
+--    3. alpha_signals          — Validated signals ingested from Wing B.
+--    4. orders                 — Parent order intent + risk/execution status.
+--                                Derived fill totals live in views, not here.
+--    5. order_slices           — Child ZMQ dispatches per parent order (1NF).
+--    6. trades                 — Canonical executed fills (bps integer pricing;
+--                                derived USD/notional metrics live in views).
+--    7. positions              — Current/final position state per (session_id, symbol).
+--    8. pnl_snapshots          — Time-series PnL marks per (session_id, symbol).
+--    9. circuit_breaker_events — Daily-loss halts and async AI post-mortems.
 -- ─────────────────────────────────────────────────────────────────────────────
 
--- Enable TimescaleDB extension (must be installed on the PostgreSQL server)
-CREATE EXTENSION IF NOT EXISTS timescaledb;
+PRAGMA foreign_keys = ON;
 
--- ─────────────────────────────────────────────────────────────────────────────
---  TRADES TABLE
---  One row per fill from the C++ engine.
---  trade_id matches the C++ Trade.trade_id — globally unique.
---  executed_at is the primary time column for TimescaleDB hypertable partitioning.
--- ─────────────────────────────────────────────────────────────────────────────
+-- 1. Instruments dimension
+CREATE TABLE IF NOT EXISTS instruments (
+    symbol       TEXT PRIMARY KEY,
+    asset_class  TEXT NOT NULL DEFAULT 'EQUITY',
+    currency     TEXT NOT NULL DEFAULT 'USD',
+    is_active    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at   TEXT NOT NULL
+);
 
+-- 2. Trading sessions (each Wing A startup creates one session)
+CREATE TABLE IF NOT EXISTS trading_sessions (
+    session_id              TEXT PRIMARY KEY,
+    mode                    TEXT NOT NULL CHECK (mode IN ('PAPER', 'LIVE')),
+    starting_cash_usd       REAL NOT NULL CHECK (starting_cash_usd >= 0),
+    max_daily_loss_usd      REAL NOT NULL CHECK (max_daily_loss_usd > 0),
+    max_total_notional_usd  REAL NOT NULL CHECK (max_total_notional_usd > 0),
+    target_annual_vol       REAL NOT NULL CHECK (target_annual_vol > 0),
+    started_at              TEXT NOT NULL,
+    ended_at                TEXT
+);
+
+-- 3. Alpha signals ingested from Wing B
+CREATE TABLE IF NOT EXISTS alpha_signals (
+    signal_id        TEXT PRIMARY KEY,
+    session_id       TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    symbol           TEXT NOT NULL REFERENCES instruments(symbol) ON DELETE RESTRICT,
+    signal_value     REAL NOT NULL CHECK (signal_value BETWEEN -1.0 AND 1.0),
+    confidence       REAL NOT NULL CHECK (confidence BETWEEN 0.0 AND 1.0),
+    target_qty       INTEGER NOT NULL CHECK (target_qty > 0),
+    limit_price_bps  INTEGER NOT NULL DEFAULT 0 CHECK (limit_price_bps >= 0),
+    source_file      TEXT,
+    generated_at     TEXT NOT NULL,
+    ingested_at      TEXT NOT NULL
+);
+
+-- 4. Parent orders (sized by PortfolioConstructor, gated by RiskGate)
+CREATE TABLE IF NOT EXISTS orders (
+    order_id          TEXT PRIMARY KEY,
+    session_id        TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    signal_id         TEXT REFERENCES alpha_signals(signal_id) ON DELETE SET NULL,
+    symbol            TEXT NOT NULL REFERENCES instruments(symbol) ON DELETE RESTRICT,
+    side              TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    order_type        TEXT NOT NULL CHECK (order_type IN ('LIMIT', 'MARKET')),
+    requested_qty     INTEGER NOT NULL CHECK (requested_qty > 0),
+    limit_price_bps   INTEGER NOT NULL DEFAULT 0 CHECK (limit_price_bps >= 0),
+    mid_price_bps     INTEGER CHECK (mid_price_bps IS NULL OR mid_price_bps > 0),
+    execution_algo    TEXT NOT NULL DEFAULT 'SINGLE' CHECK (execution_algo IN ('SINGLE', 'TWAP')),
+    status            TEXT NOT NULL CHECK (
+                          status IN ('NEW', 'SENT', 'OPEN', 'PARTIALLY_FILLED', 'FILLED', 'CANCELLED', 'REJECTED')
+                      ),
+    rejection_reason  TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+-- 5. Child slices dispatched to the C++ matching engine via ZMQ PUSH
+CREATE TABLE IF NOT EXISTS order_slices (
+    slice_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id         TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE,
+    slice_index      INTEGER NOT NULL CHECK (slice_index >= 0),
+    quantity         INTEGER NOT NULL CHECK (quantity > 0),
+    price_bps        INTEGER NOT NULL DEFAULT 0 CHECK (price_bps >= 0),
+    order_type       TEXT NOT NULL CHECK (order_type IN ('LIMIT', 'MARKET')),
+    dispatch_status  TEXT NOT NULL CHECK (dispatch_status IN ('SENT', 'FAILED', 'CANCELLED')),
+    retry_count      INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    sent_at          TEXT NOT NULL,
+    UNIQUE (order_id, slice_index)
+);
+
+-- 6. Executed fills (core trade history)
 CREATE TABLE IF NOT EXISTS trades (
-    trade_id          BIGINT          NOT NULL,       -- C++ engine trade ID
-    symbol            VARCHAR(10)     NOT NULL,       -- e.g. 'AAPL'
-    price_bps         BIGINT          NOT NULL,       -- fill price in basis points
-    quantity          INTEGER         NOT NULL CHECK (quantity > 0),
-    maker_order_id    BIGINT,                         -- resting order that was hit
-    taker_order_id    BIGINT,                         -- incoming order that hit
-    realised_pnl_usd  NUMERIC(12, 4)  DEFAULT 0,     -- PnL locked in by this fill
-    executed_at       TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
-
-    CONSTRAINT trades_pkey PRIMARY KEY (trade_id, executed_at)
-    -- Composite PK required by TimescaleDB hypertable (must include time column)
+    trade_pk          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id        TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    order_id          TEXT REFERENCES orders(order_id) ON DELETE SET NULL,
+    symbol            TEXT NOT NULL REFERENCES instruments(symbol) ON DELETE RESTRICT,
+    engine_trade_id   INTEGER NOT NULL,
+    maker_order_id    INTEGER,
+    taker_order_id    INTEGER,
+    our_side          TEXT NOT NULL CHECK (our_side IN ('BUY', 'SELL')),
+    taker_side        TEXT NOT NULL CHECK (taker_side IN ('BUY', 'SELL')),
+    price_bps         INTEGER NOT NULL CHECK (price_bps > 0),
+    quantity          INTEGER NOT NULL CHECK (quantity > 0),
+    realised_pnl_bps  INTEGER NOT NULL DEFAULT 0,
+    executed_at       TEXT NOT NULL,
+    recorded_at       TEXT NOT NULL,
+    UNIQUE (session_id, symbol, engine_trade_id)
 );
 
--- Convert trades to a TimescaleDB hypertable partitioned by executed_at
--- chunk_time_interval: one chunk per day — efficient for daily range queries
-SELECT create_hypertable(
-    'trades',
-    'executed_at',
-    chunk_time_interval => INTERVAL '1 day',
-    if_not_exists => TRUE
-);
-
--- Index on symbol for per-symbol queries (e.g. "all AAPL fills today")
-CREATE INDEX IF NOT EXISTS idx_trades_symbol_time
-    ON trades (symbol, executed_at DESC);
-
--- ─────────────────────────────────────────────────────────────────────────────
---  POSITIONS TABLE
---  One row per symbol — upserted (INSERT ... ON CONFLICT DO UPDATE) after each fill.
---  Tracks the live net position and cost basis.
--- ─────────────────────────────────────────────────────────────────────────────
-
+-- 7. Net positions per (session_id, symbol)
 CREATE TABLE IF NOT EXISTS positions (
-    symbol              VARCHAR(10)     NOT NULL PRIMARY KEY,
-    net_quantity        INTEGER         NOT NULL DEFAULT 0,
-        -- positive = long, negative = short
-    avg_cost_bps        BIGINT          NOT NULL DEFAULT 0,
-        -- volume-weighted average cost in basis points
-    realised_pnl_bps    BIGINT          NOT NULL DEFAULT 0,
-        -- cumulative realised PnL in basis points
-    unrealised_pnl_bps  BIGINT          NOT NULL DEFAULT 0,
-        -- mark-to-market PnL in basis points (updated by PnLTracker on price tick)
-    updated_at          TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+    session_id          TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    symbol              TEXT NOT NULL REFERENCES instruments(symbol) ON DELETE RESTRICT,
+    net_quantity        INTEGER NOT NULL DEFAULT 0,
+    avg_cost_bps        INTEGER NOT NULL DEFAULT 0,
+    realised_pnl_bps    INTEGER NOT NULL DEFAULT 0,
+    unrealised_pnl_bps  INTEGER NOT NULL DEFAULT 0,
+    last_price_bps      INTEGER NOT NULL DEFAULT 0,
+    updated_at          TEXT NOT NULL,
+    PRIMARY KEY (session_id, symbol)
 );
 
--- Seed the positions table with zero positions for all symbols
--- (safe to re-run — INSERT ... ON CONFLICT DO NOTHING)
-INSERT INTO positions (symbol, net_quantity, avg_cost_bps)
-VALUES
-    ('AAPL', 0, 0),
-    ('MSFT', 0, 0),
-    ('TSLA', 0, 0),
-    ('NVDA', 0, 0)
-ON CONFLICT (symbol) DO NOTHING;
-
--- ─────────────────────────────────────────────────────────────────────────────
---  PNL SNAPSHOTS TABLE
---  Periodic PnL snapshots for charting history in the dashboard.
---  Inserted every minute by a background task in PnLTracker.
--- ─────────────────────────────────────────────────────────────────────────────
-
+-- 8. Mark-to-market PnL snapshots for intraday/historical curve analysis
 CREATE TABLE IF NOT EXISTS pnl_snapshots (
-    symbol              VARCHAR(10)     NOT NULL,
-    realised_pnl_usd    NUMERIC(12, 4)  NOT NULL,
-    unrealised_pnl_usd  NUMERIC(12, 4)  NOT NULL,
-    total_pnl_usd       NUMERIC(12, 4)  NOT NULL,
-    net_quantity        INTEGER         NOT NULL,
-    mid_price_usd       NUMERIC(12, 4),             -- market price at snapshot time
-    snapshot_at         TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+    snapshot_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    symbol              TEXT NOT NULL REFERENCES instruments(symbol) ON DELETE RESTRICT,
+    net_quantity        INTEGER NOT NULL,
+    mid_price_bps       INTEGER NOT NULL DEFAULT 0,
+    realised_pnl_bps    INTEGER NOT NULL,
+    unrealised_pnl_bps  INTEGER NOT NULL,
+    snapshot_at         TEXT NOT NULL
 );
 
-SELECT create_hypertable(
-    'pnl_snapshots',
-    'snapshot_at',
-    chunk_time_interval => INTERVAL '1 day',
-    if_not_exists => TRUE
+-- 9. Circuit-breaker halt events and optional post-mortem narrative
+CREATE TABLE IF NOT EXISTS circuit_breaker_events (
+    event_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id           TEXT NOT NULL REFERENCES trading_sessions(session_id) ON DELETE CASCADE,
+    daily_pnl_usd        REAL NOT NULL,
+    loss_limit_usd       REAL NOT NULL CHECK (loss_limit_usd > 0),
+    market_open_minutes  INTEGER NOT NULL DEFAULT 0 CHECK (market_open_minutes >= 0),
+    triggered_at         TEXT NOT NULL,
+    postmortem_text      TEXT,
+    postmortem_at        TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_pnl_symbol_time
-    ON pnl_snapshots (symbol, snapshot_at DESC);
+-- Indexes for analytical queries
+CREATE INDEX IF NOT EXISTS idx_alpha_signals_session_symbol
+    ON alpha_signals (session_id, symbol, generated_at);
 
--- ─────────────────────────────────────────────────────────────────────────────
---  CONTINUOUS AGGREGATE — hourly PnL summary
---  TimescaleDB pre-computes this incrementally.
---  Query: SELECT * FROM pnl_hourly WHERE symbol = 'AAPL' ORDER BY bucket DESC
--- ─────────────────────────────────────────────────────────────────────────────
+CREATE INDEX IF NOT EXISTS idx_orders_session_symbol
+    ON orders (session_id, symbol, created_at);
 
-CREATE MATERIALIZED VIEW IF NOT EXISTS pnl_hourly
-WITH (timescaledb.continuous) AS
-SELECT
-    time_bucket('1 hour', snapshot_at)  AS bucket,
-    symbol,
-    LAST(total_pnl_usd, snapshot_at)    AS pnl_at_hour_end,
-    MAX(total_pnl_usd)                  AS pnl_high,
-    MIN(total_pnl_usd)                  AS pnl_low,
-    COUNT(*)                            AS snapshot_count
-FROM pnl_snapshots
-GROUP BY bucket, symbol
-WITH NO DATA;
+CREATE INDEX IF NOT EXISTS idx_orders_signal
+    ON orders (signal_id);
 
--- Refresh policy: update the hourly aggregate every 30 minutes
-SELECT add_continuous_aggregate_policy(
-    'pnl_hourly',
-    start_offset => INTERVAL '3 hours',
-    end_offset   => INTERVAL '1 minute',
-    schedule_interval => INTERVAL '30 minutes',
-    if_not_exists => TRUE
-);
+CREATE INDEX IF NOT EXISTS idx_order_slices_order
+    ON order_slices (order_id, slice_index);
 
--- ─────────────────────────────────────────────────────────────────────────────
---  DATA RETENTION POLICY
---  Keep raw trade data for 1 year, PnL snapshots for 90 days.
---  Older data auto-dropped by TimescaleDB background job.
--- ─────────────────────────────────────────────────────────────────────────────
+CREATE INDEX IF NOT EXISTS idx_trades_session_time
+    ON trades (session_id, executed_at);
 
-SELECT add_retention_policy(
-    'trades',
-    INTERVAL '1 year',
-    if_not_exists => TRUE
-);
+CREATE INDEX IF NOT EXISTS idx_trades_symbol_time
+    ON trades (symbol, executed_at);
 
-SELECT add_retention_policy(
-    'pnl_snapshots',
-    INTERVAL '90 days',
-    if_not_exists => TRUE
-);
+CREATE INDEX IF NOT EXISTS idx_trades_order
+    ON trades (order_id);
 
--- ─────────────────────────────────────────────────────────────────────────────
---  COMPRESSION POLICY
---  Compress chunks older than 7 days — reduces storage by ~90%.
--- ─────────────────────────────────────────────────────────────────────────────
+CREATE INDEX IF NOT EXISTS idx_pnl_snapshots_session_symbol_time
+    ON pnl_snapshots (session_id, symbol, snapshot_at);
 
-ALTER TABLE trades        SET (timescaledb.compress, timescaledb.compress_segmentby = 'symbol');
-ALTER TABLE pnl_snapshots SET (timescaledb.compress, timescaledb.compress_segmentby = 'symbol');
-
-SELECT add_compression_policy('trades',        INTERVAL '7 days', if_not_exists => TRUE);
-SELECT add_compression_policy('pnl_snapshots', INTERVAL '7 days', if_not_exists => TRUE);
+CREATE INDEX IF NOT EXISTS idx_cb_events_session_time
+    ON circuit_breaker_events (session_id, triggered_at);

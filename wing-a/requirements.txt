@@ -13,8 +13,7 @@ pyzmq==26.0.3
 # ── WebSocket client — Alpaca market data feed ────────────────────────────────
 websocket-client==1.8.0
 
-# ── Database — TimescaleDB (PostgreSQL) persistence ───────────────────────────
-psycopg2-binary==2.9.9          # Binary wheel — no libpq-dev needed at runtime
+# ── Database — Mandatory local SQLite persistence (stdlib sqlite3) ─────────────
 
 # ── .env file loading — config/settings.py reads secrets/overrides from .env ──
 python-dotenv>=1.0.1            # floor, not pin — shared venv also installs apache-airflow (wing-bb), which wants a newer one

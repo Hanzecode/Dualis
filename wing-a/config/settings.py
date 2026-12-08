@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 # Load variables from a .env file at the project root (if present) into the
 # process environment BEFORE any os.getenv() calls below run. This means you
 # can just run `python main.py` from a plain terminal — no need to export
-# TIMESCALE_URL/AWS_*/ALPACA_*/FRED_API_KEY by hand every time.
+# WING_A_DB_PATH/AWS_*/ALPACA_*/FRED_API_KEY by hand every time.
 # Real environment variables (e.g. exported in your shell) still take
 # precedence — load_dotenv() never overrides an already-set variable.
 load_dotenv()
@@ -106,17 +106,15 @@ class PortfolioConfig:
 
 @dataclass
 class DatabaseConfig:
-    # TimescaleDB connection string for trade/position persistence
-    timescale_url: str = os.getenv(
-        "TIMESCALE_URL",
-        "postgresql://quant:quant@localhost:5432/quantcore"
+    # Mandatory local SQLite database for Wing A trade history, orders,
+    # signals, positions, PnL snapshots, and circuit-breaker events.
+    sqlite_path: str = os.getenv(
+        "WING_A_DB_PATH",
+        str(Path(__file__).resolve().parents[1] / "data" / "wing_a_trades.db"),
     )
 
-    # PostgreSQL RDS for Wing B factors/predictions (read-only from Wing A)
-    rds_url: str = os.getenv(
-        "RDS_URL",
-        "postgresql://quant:quant@localhost:5432/quantcore_analytics"
-    )
+    # Throttle interval (seconds) for periodic mark-to-market snapshots
+    pnl_snapshot_interval_s: float = float(os.getenv("PNL_SNAPSHOT_INTERVAL_S", "60"))
 
 
 @dataclass

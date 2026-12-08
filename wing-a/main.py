@@ -21,17 +21,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import timezone
 import signal
 import sys
 import threading
 from typing import Optional
+from uuid import uuid4
 
 import uvicorn   # pip install uvicorn
 
 from config.settings import settings
+from db.models import (
+    AlphaSignalRecord,
+    CircuitBreakerEventRecord,
+    OrderRecord,
+    utc_now_iso,
+)
+from db.store import TradeDatabase
 from signal_ingestion.ingestor import SignalIngestor, AlphaSignal
 from portfolio.constructor import PortfolioConstructor, Order
-from risk.gate import RiskGate
+from risk.gate import RejectionReason, RiskGate
 from risk.circuit_breaker_explainer import (   # NEW
     CircuitBreakerExplainer, build_halt_context
 )
@@ -118,24 +127,31 @@ class WingA:
 
         # ── Build components bottom-up ────────────────────────────────────────
 
+        # 0. Mandatory SQLite database — fail fast if persistence cannot start
+        self.db = TradeDatabase(settings)
+        self.session = self.db.start_session(settings)
+
         # 1. AI explainer — no dependencies, build first
         self.explainer = CircuitBreakerExplainer()
 
         # 2. OrderManager
         self.order_manager = OrderManager(
             on_fill=self._on_fill_from_engine,
+            db=self.db,
         )
 
         # 3. PnLTracker
         self.pnl_tracker = PnLTracker(
             on_position_update=self._on_position_update,
             on_pnl_update=self._on_pnl_update,
+            db=self.db,
         )
 
-        # 4. RiskGate — now wired with on_halt callback
+        # 4. RiskGate — wired with on_halt and on_rejected persistence callbacks
         self.risk_gate = RiskGate(
             on_approved=self.order_manager.on_order,
             on_halt=self._on_halt,      # NEW: fires when circuit breaker trips
+            on_rejected=self._on_order_rejected,
         )
 
         # 5. PortfolioConstructor
@@ -187,6 +203,8 @@ class WingA:
         self.alpaca_feed.stop()
         self.fill_subscriber.stop()
         self.order_manager.shutdown()
+        self.db.end_session(self.session.session_id)
+        self.db.close()
         logger.info("Wing A stopped cleanly")
 
     # ── Cross-cutting callbacks (fan-out to multiple receivers) ───────────────
@@ -198,9 +216,33 @@ class WingA:
         if len(self._fill_buffer) > self._FILL_BUFFER_MAX:
             self._fill_buffer = self._fill_buffer[-self._FILL_BUFFER_MAX:]
 
-        self.order_manager.on_fill(fill)
-        self.pnl_tracker.on_fill(fill)
+        matched_order_id = self.order_manager.on_fill(fill)
+        self.pnl_tracker.on_fill(fill, order_id=matched_order_id)
         dashboard_api.update_fill(fill)
+
+    def _on_order_rejected(
+        self, order: Order, reason: RejectionReason, message: str
+    ) -> None:
+        """Persist risk-rejected order attempts for execution analysis."""
+        now = utc_now_iso()
+        self.db.orders.insert(
+            OrderRecord(
+                order_id=str(uuid4()),
+                session_id=self.session.session_id,
+                signal_id=order.signal_id,
+                symbol=order.symbol,
+                side=order.side,
+                order_type=order.order_type,
+                requested_qty=order.quantity,
+                limit_price_bps=order.price_bps,
+                mid_price_bps=order.mid_price_bps,
+                execution_algo="SINGLE",
+                status="REJECTED",
+                rejection_reason=f"{reason.name}: {message}",
+                created_at=now,
+                updated_at=now,
+            )
+        )
 
     def _on_halt(self) -> None:
         """
@@ -219,10 +261,21 @@ class WingA:
             market_open_minutes = minutes_open,
         )
 
+        event_id = self.db.circuit_breakers.insert(
+            CircuitBreakerEventRecord(
+                session_id=self.session.session_id,
+                daily_pnl_usd=ctx.daily_pnl_usd,
+                loss_limit_usd=ctx.limit_usd,
+                market_open_minutes=minutes_open,
+                triggered_at=ctx.halt_time.astimezone(timezone.utc).isoformat(),
+            )
+        )
+
         # on_complete: fires when Claude responds (~1–2s later).
         # Pushes the finished post-mortem to the dashboard WebSocket
         # so the browser updates without the user needing to refresh.
         def on_postmortem_ready(text: str) -> None:
+            self.db.circuit_breakers.attach_postmortem(event_id, text)
             dashboard_api.update_postmortem(text)
             logger.info("Post-mortem pushed to dashboard (%d chars)", len(text))
 
@@ -249,8 +302,22 @@ class WingA:
         self.pnl_tracker.on_market_price(symbol, mid_bps)
         dashboard_api.update_quote(symbol, bid_usd, ask_usd)
 
-    def _on_signal(self, signal) -> None:
+    def _on_signal(self, signal: AlphaSignal) -> None:
         """Called by SignalIngestor for every validated AlphaSignal."""
+        self.db.signals.insert(
+            AlphaSignalRecord(
+                signal_id=signal.signal_id,
+                session_id=self.session.session_id,
+                symbol=signal.symbol,
+                signal_value=signal.signal,
+                confidence=signal.confidence,
+                target_qty=signal.target_qty,
+                limit_price_bps=signal.limit_price_bps,
+                source_file=signal.source_file,
+                generated_at=signal.generated_at.astimezone(timezone.utc).isoformat(),
+                ingested_at=utc_now_iso(),
+            )
+        )
         dashboard_api.update_signal(signal)
         self.portfolio.on_signal(signal)
 

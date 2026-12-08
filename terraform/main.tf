@@ -29,8 +29,8 @@ resource "aws_key_pair" "this" {
 }
 
 # ── Firewall: only SSH and the dashboard, only from allowed_cidr ───────────
-# ZMQ (5556/5557) and TimescaleDB (5434) are deliberately NOT opened here —
-# they only need to be reachable inside the VM's own Docker network, the
+# ZMQ (5556/5557) is deliberately NOT opened here —
+# it only needs to be reachable inside the VM's own Docker network, the
 # same "don't expose more than the job needs" principle as everything else
 # in this project's risk design.
 resource "aws_security_group" "this" {

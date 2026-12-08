@@ -32,11 +32,6 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 # lives in a single file and needs zero setup. Same code works on both.
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///wing_b_local.db")
 
-# ── Redis location (used to notify Wing A instantly) ─────────────
-# Redis is optional in local dev — the code checks for it gracefully.
-REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
-REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))  # int() because env vars are always strings
-
 # ── FRED (Federal Reserve Economic Data) ──────────────────────────
 # FRED is the St. Louis Fed's free macro-data service. You need a
 # free API key from https://fred.stlouisfed.org/docs/api/api_key.html

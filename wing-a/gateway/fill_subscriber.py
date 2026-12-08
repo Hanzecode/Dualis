@@ -57,7 +57,8 @@ class FillSubscriber:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=3)
+        if self._thread.is_alive():
+            self._thread.join(timeout=3)
 
     def _recv_loop(self) -> None:
         """Blocking receive loop — runs on daemon thread."""

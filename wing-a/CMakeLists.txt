@@ -31,9 +31,9 @@ endif()
 # WHY OPTIONAL?
 # FlatOrderBook and BookRouter are header-only and depend only on the STL.
 # OrderBook (std::map) implementation is in order_book.cpp — also STL-only.
-# The three external deps (ZMQ, nlohmann, PostgreSQL) are only needed by:
+# The external deps (ZMQ, nlohmann) are only needed by:
 #   - zmq_signal_consumer.hpp  -> needs cppzmq + nlohmann_json
-#   - execution_engine.hpp     -> needs cppzmq + nlohmann_json + PostgreSQL
+#   - execution_engine.hpp     -> needs cppzmq + nlohmann_json
 # So the library and all tests compile and run without any of them installed.
 
 # ZeroMQ C++ bindings — needed by zmq_signal_consumer.hpp and execution_engine.hpp
@@ -52,14 +52,6 @@ else()
     message(STATUS "nlohmann_json NOT found — JSON parsing disabled")
 endif()
 
-# PostgreSQL client — needed by execution_engine.hpp persist_trade()
-find_package(PostgreSQL QUIET)
-if(PostgreSQL_FOUND)
-    message(STATUS "PostgreSQL found")
-else()
-    message(STATUS "PostgreSQL NOT found — DB persistence disabled")
-endif()
-
 # ── Core library ──────────────────────────────────────────────────────────────
 # What goes in here vs stays header-only:
 #
@@ -73,7 +65,7 @@ endif()
 #   risk_manager.hpp         -> header-only (inline implementations; could be split later)
 #
 #   zmq_signal_consumer.hpp  -> header-only (inline; ZMQ availability checked below)
-#   execution_engine.hpp     -> header-only (inline; ZMQ + PG availability checked below)
+#   execution_engine.hpp     -> header-only (inline; ZMQ availability checked below)
 
 add_library(quantcore_lib STATIC
     src/order_book.cpp          # OrderBook (std::map) — the only compiled translation unit
@@ -92,10 +84,6 @@ endif()
 
 if(nlohmann_json_FOUND)
     target_link_libraries(quantcore_lib PUBLIC nlohmann_json::nlohmann_json)
-endif()
-
-if(PostgreSQL_FOUND)
-    target_link_libraries(quantcore_lib PUBLIC PostgreSQL::PostgreSQL)
 endif()
 
 # ── Main executable ───────────────────────────────────────────────────────────

@@ -26,10 +26,11 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Set
+from uuid import uuid4
 
 from config.settings import Settings, settings as default_settings
 
@@ -50,6 +51,8 @@ class AlphaSignal:
     target_qty:      int      # absolute target position size (shares)
     limit_price_bps: int      # 0 = use market order
     generated_at:    datetime # UTC timestamp from Wing B
+    signal_id:       str = field(default_factory=lambda: str(uuid4()))
+    source_file:     Optional[str] = None
 
     @property
     def is_buy(self) -> bool:
@@ -106,7 +109,8 @@ class SignalIngestor:
     def stop(self) -> None:
         logger.info("SignalIngestor stopping")
         self._stop_event.set()        # Signal the loop to exit
-        self._thread.join(timeout=5)  # Wait up to 5s for clean exit
+        if self._thread.is_alive():
+            self._thread.join(timeout=5)  # Wait up to 5s for clean exit
 
     # ── Private ───────────────────────────────────────────────────────────────
 
@@ -177,9 +181,11 @@ class SignalIngestor:
             logger.warning("Malformed JSON in %s: %s", file_path, e)
             return None
 
-        return self._validate(data, key=file_path.name)
+        return self._validate(data, key=file_path.name, source_file=str(file_path.name))
 
-    def _validate(self, data: dict, key: str) -> Optional[AlphaSignal]:
+    def _validate(
+        self, data: dict, key: str, source_file: Optional[str] = None
+    ) -> Optional[AlphaSignal]:
         """
         Validate schema, staleness, and universe membership.
         Returns None (and logs why) if the signal should be rejected.
@@ -247,4 +253,5 @@ class SignalIngestor:
             target_qty=target_qty,
             limit_price_bps=limit_price_bps,
             generated_at=generated_at,
+            source_file=source_file,
         )

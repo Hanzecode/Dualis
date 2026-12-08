@@ -1,14 +1,25 @@
-# wing-bb/docker/db.Dockerfile — Wing B's isolated 3NF analytics database.
+# wing-bb/docker/db.Dockerfile — Dedicated isolated SQLite container for Wing B.
 #
-# Runs PostgreSQL 16 on Alpine and pre-loads Wing B's 3NF domain tables,
-# model-run tracking tables, indexes, and point-in-time serving views on
-# initial volume creation.
+# Owns and initializes `/db/wing_b.db` (3NF market/SEC/macro domain tables,
+# ML training run registry, and point-in-time SQL views) in WAL mode on
+# `wing_b_db_data`, and provides direct `sqlite3` CLI inspection:
+#   docker compose exec wing-b-db sqlite3 /db/wing_b.db
 #
 # Build from wing-bb/ as context:
 #   docker build -f docker/db.Dockerfile -t dualis-wing-b-db .
 
-FROM postgres:16-alpine
+FROM alpine:3.20
 
-COPY db/init.sql /docker-entrypoint-initdb.d/01_init.sql
+RUN apk add --no-cache sqlite
 
-EXPOSE 5432
+COPY db/schema.sql /etc/wing-b-sqlite/schema.sql
+COPY common/views.sql /etc/wing-b-sqlite/views.sql
+COPY docker/sqlite-entrypoint.sh /usr/local/bin/sqlite-entrypoint.sh
+
+RUN chmod +x /usr/local/bin/sqlite-entrypoint.sh && mkdir -p /db
+
+ENV SQLITE_DB_PATH=/db/wing_b.db
+
+VOLUME ["/db"]
+
+ENTRYPOINT ["/usr/local/bin/sqlite-entrypoint.sh"]

@@ -24,16 +24,27 @@ from sqlalchemy import create_engine, event, inspect, text
 
 from common.config import DATABASE_URL
 
-engine = create_engine(DATABASE_URL, future=True)
+if DATABASE_URL.startswith("sqlite") and DATABASE_URL != "sqlite:///:memory:":
+    _raw_sqlite_path = DATABASE_URL.replace("sqlite:///", "", 1)
+    if _raw_sqlite_path and _raw_sqlite_path != ":memory:":
+        Path(_raw_sqlite_path).expanduser().resolve().parent.mkdir(parents=True, exist_ok=True)
+
+_connect_args = {"timeout": 30} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, future=True, connect_args=_connect_args)
 VIEWS_SQL_PATH = Path(__file__).resolve().with_name("views.sql")
 
 
-# SQLite does not enforce foreign keys unless this is enabled per connection.
+# SQLite requires per-connection foreign_keys enforcement and benefits from WAL
+# journaling when shared across ETL/scorer and the Streamlit monitoring studio.
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection: Any, _connection_record: Any) -> None:
+    def _configure_sqlite_connection(dbapi_connection: Any, _connection_record: Any) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        if engine.url.database and engine.url.database != ":memory:":
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
         # Make LN() available even in SQLite builds without SQLITE_ENABLE_MATH_FUNCTIONS.
         dbapi_connection.create_function(
             "LN", 1,
@@ -43,19 +54,13 @@ if engine.dialect.name == "sqlite":
         cursor.close()
 
 
-def _build_base_table_ddl(dialect_name: str) -> list[str]:
-    sector_pk = (
-        "SERIAL PRIMARY KEY"
-        if dialect_name == "postgresql"
-        else "INTEGER PRIMARY KEY"
+BASE_TABLE_DDL = [
+    """
+    CREATE TABLE IF NOT EXISTS sectors (
+        sector_id INTEGER PRIMARY KEY,
+        sector_name VARCHAR(50) NOT NULL UNIQUE
     )
-    return [
-        f"""
-        CREATE TABLE IF NOT EXISTS sectors (
-            sector_id {sector_pk},
-            sector_name VARCHAR(50) NOT NULL UNIQUE
-        )
-        """,
+    """,
     """
     CREATE TABLE IF NOT EXISTS securities (
         ticker VARCHAR(10) PRIMARY KEY,
@@ -193,10 +198,7 @@ def _build_base_table_ddl(dialect_name: str) -> list[str]:
         FOREIGN KEY (run_id) REFERENCES model_training_runs(run_id) ON DELETE CASCADE
     )
     """,
-    ]
-
-
-BASE_TABLE_DDL = _build_base_table_ddl(engine.dialect.name)
+]
 
 INDEX_DDL = [
     "CREATE INDEX IF NOT EXISTS idx_wm_date_ticker ON weekly_market (as_of_date, ticker)",

@@ -22,14 +22,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-# ── Database location ─────────────────────────────────────────────
-# os.getenv("NAME", default) reads the environment variable NAME.
-# If it doesn't exist, it falls back to the default after the comma.
-#
-# In production (Kubernetes), DATABASE_URL points at PostgreSQL:
-#   postgresql://user:password@postgres-svc:5432/hedgefund
-# For local learning, we fall back to SQLite — a tiny database that
-# lives in a single file and needs zero setup. Same code works on both.
+# ── Database ───────────────────────────────────────────────────────
+# SQLite lives in a single file locally (wing_b_local.db) and in an
+# isolated SQLite container volume (/db/wing_b.db) under Docker Compose.
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///wing_b_local.db")
 
 # ── FRED (Federal Reserve Economic Data) ──────────────────────────

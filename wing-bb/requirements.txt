@@ -7,9 +7,8 @@ pyarrow>=14.0         # required by Polars for pandas interop
 pandas>=2.0           # used at the boundaries (DB I/O, yfinance)
 numpy>=1.24           # numerical arrays under everything
 
-# ── Database ───────────────────────────────────────────────────────
-SQLAlchemy>=2.0            # database toolkit; SQLite local, Postgres in Docker/prod
-psycopg2-binary>=2.9.9     # PostgreSQL driver for isolated wing-b-db container
+# ── Database — SQLite (stdlib sqlite3 + SQLAlchemy) ────────────────
+SQLAlchemy>=2.0            # database toolkit for Wing B's 3NF SQLite store
 
 # ── Machine learning ───────────────────────────────────────────────
 scikit-learn>=1.3     # GradientBoostingRegressor for the valuation model

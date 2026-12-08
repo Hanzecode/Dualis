@@ -31,7 +31,7 @@ from ml_monitor import (
 st.set_page_config(page_title="Run History & SQL Lab — Wing B", layout="wide")
 st.title("5. Training Run Registry & SQL Experiment Lab")
 st.caption(
-    "Audit every logged training run in the 3NF SQLite/PostgreSQL registry "
+    "Audit every logged training run in the 3NF SQLite registry "
     "(`model_training_runs` + child feature/parameter/detail tables) or test custom SQL slices."
 )
 

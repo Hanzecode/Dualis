@@ -5,12 +5,13 @@ across all 6 dashboard entrypoints.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from sqlalchemy import inspect
 from streamlit.testing.v1 import AppTest
 
-from common.db import _build_base_table_ddl, engine, init_tables
+from common.db import BASE_TABLE_DDL, engine, init_tables
 from dashboard import ml_monitor
 
 
@@ -38,21 +39,54 @@ def test_human_signal_artifacts_removed():
     }.issubset(tables)
 
 
-def test_postgres_and_sqlite_ddl_generation():
-    pg_ddl = "\n".join(_build_base_table_ddl("postgresql"))
-    sq_ddl = "\n".join(_build_base_table_ddl("sqlite"))
-    assert "sector_id SERIAL PRIMARY KEY" in pg_ddl
-    assert "sector_id INTEGER PRIMARY KEY" in sq_ddl
-    assert "analyst_signals" not in pg_ddl
-    assert "analyst_signals" not in sq_ddl
+def test_sqlite_container_schema_and_views_execute_cleanly(tmp_path):
+    ddl_joined = "\n".join(BASE_TABLE_DDL)
+    assert "sector_id INTEGER PRIMARY KEY" in ddl_joined
+    assert "analyst_signals" not in ddl_joined
 
-    init_sql_path = Path(__file__).resolve().parent / "db" / "init.sql"
-    assert init_sql_path.exists()
-    init_sql = init_sql_path.read_text(encoding="utf-8")
-    assert "sector_id SERIAL PRIMARY KEY" in init_sql
-    assert "CREATE OR REPLACE VIEW v_training_dataset" in init_sql
-    assert "CREATE OR REPLACE VIEW v_scoring_universe" in init_sql
-    assert "analyst_signals" not in init_sql
+    root = Path(__file__).resolve().parent
+    schema_sql = (root / "db" / "schema.sql").read_text(encoding="utf-8")
+    views_sql = (root / "common" / "views.sql").read_text(encoding="utf-8")
+    assert "analyst_signals" not in schema_sql or "DROP TABLE IF EXISTS analyst_signals" in schema_sql
+    assert (root / "docker" / "db.Dockerfile").exists()
+    assert (root / "docker" / "sqlite-entrypoint.sh").exists()
+
+    # Prove the exact SQL scripts executed by wing-b-db's sqlite-entrypoint.sh
+    # initialize all 11 3NF tables and 5 views cleanly in a fresh SQLite DB.
+    test_db = tmp_path / "container_init_test.db"
+    conn = sqlite3.connect(str(test_db))
+    try:
+        conn.executescript(schema_sql)
+        conn.executescript(views_sql)
+        tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        views = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='view'")
+        }
+        assert {
+            "sectors",
+            "securities",
+            "macro_series",
+            "sector_prices",
+            "weekly_market",
+            "sec_fundamentals",
+            "macro_indicators",
+            "model_training_runs",
+            "model_run_features",
+            "model_run_parameters",
+            "model_run_details",
+        }.issubset(tables)
+        assert "analyst_signals" not in tables
+        assert {
+            "v_macro_factors",
+            "v_weekly_pit_panel",
+            "v_training_dataset",
+            "v_scoring_universe",
+            "sector_fundamentals",
+        }.issubset(views)
+    finally:
+        conn.close()
 
 
 def test_ml_monitor_diagnostics_helpers():

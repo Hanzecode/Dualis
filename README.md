@@ -55,7 +55,7 @@ graph TD
         SQL["common/views.sql<br/>v_weekly_pit_panel → v_training_dataset / v_scoring_universe"]
         SCORE["run_score.py → scoring/scorer.py<br/>SQL-driven valuation model → alpha score<br/>(looped, ~every 30s)"]
         MLMON["dashboard/app.py<br/>ML training & diagnostics monitor (Streamlit)"]
-        DB[("SQLite / Postgres<br/>3NF domain + model_training_runs tables")]
+        DB[("SQLite (3NF)<br/>domain + model_training_runs tables")]
         WRITER["common/signal_writer.py<br/>validate + serialize to contract"]
 
         ETL --> DB --> SQL --> SCORE
@@ -139,7 +139,7 @@ Wing B owns data processing, systematic ML modeling, and model-training observab
 - **Fundamentals (SEC EDGAR Company Facts)** — quarterly US-GAAP revenue, net income, diluted EPS, and total assets (`sec_fundamentals`) with Q4 derived from annual 10-K minus Q1–Q3, gap-safe rolling TTM calculations, local JSON caching, and `available_date = filed + 1 day` to prevent lookahead bias.
 - **Macro (FRED / ALFRED)** — `DGS10` and `VIXCLS` made available the next business day, and `CPIAUCSL` and `UNRATE` pulled at their **first-release vintage dates** (`get_series_all_releases`) into `macro_indicators` (requires `FRED_API_KEY` in `wing-bb/.env`).
 
-Rather than hardcoding joins and filters in Python, the ETL loads these clean domain tables into SQLite (`wing_b_local.db`; set `DATABASE_URL` for PostgreSQL) and leaves dataset assembly to **SQL views** in `wing-bb/common/views.sql` (`v_macro_factors` → `v_weekly_pit_panel` → `v_training_dataset`, `v_scoring_universe`, and the `sector_fundamentals` view). The SQL layer performs the point-in-time backward as-of joins (`sec.available_date <= as_of_date`, `macro.available_date < as_of_date`), CPI YoY calculation, `pe_ratio = close / ttm_eps`, and `log_pe` target filtering — so data rules, exclusions, or feature filters can be modified directly in SQL without rewriting Python ETL code.
+Rather than hardcoding joins and filters in Python, the ETL loads these clean domain tables into SQLite (`wing_b_local.db` locally, or `/db/wing_b.db` in the isolated `wing-b-db` container) and leaves dataset assembly to **SQL views** in `wing-bb/common/views.sql` (`v_macro_factors` → `v_weekly_pit_panel` → `v_training_dataset`, `v_scoring_universe`, and the `sector_fundamentals` view). The SQL layer performs the point-in-time backward as-of joins (`sec.available_date <= as_of_date`, `macro.available_date < as_of_date`), CPI YoY calculation, `pe_ratio = close / ttm_eps`, and `log_pe` target filtering — so data rules, exclusions, or feature filters can be modified directly in SQL without rewriting Python ETL code.
 
 If live fetching fails, `fetch_prices` and `fetch_sec_quarterly_fundamentals` **raise** rather than silently substituting fake data. Set `ALLOW_SYNTHETIC_DATA=true` to opt into synthetic data for offline/demo runs.
 
@@ -250,7 +250,7 @@ Nothing is required to run the system directly on your machine (see Getting Star
 
 ### Run everything in containers (Docker Compose)
 
-The root `docker-compose.yml` runs the whole stack — the C++ engine, Wing A's Python process (including its mandatory SQLite store and the dashboard API on port 8000), Wing A's React dashboard (port 3000), Wing B's isolated 3NF PostgreSQL container (`wing-b-db`, port 5435), Wing B's ETL-then-score loop (`wing-b`), and Wing B's Streamlit ML Training & Monitoring Studio (`wing-b-dashboard`, port 8501):
+The root `docker-compose.yml` runs the whole stack with **100% SQLite** persistence split across dedicated, isolated SQLite containers (`wing-a-db` and `wing-b-db`) — the C++ engine, Wing A's SQLite container (`wing-a-db`), Wing A's Python process (dashboard API on port 8000), Wing A's React dashboard (port 3000), Wing B's SQLite container (`wing-b-db`), Wing B's ETL-then-score loop (`wing-b`), and Wing B's Streamlit ML Training & Monitoring Studio (`wing-b-dashboard`, port 8501):
 
 ```bash
 docker compose up --build
@@ -261,7 +261,9 @@ docker compose up --build
 - Secrets are read from the existing `wing-a/.env` and `wing-bb/.env`; they are not baked into any image.
 - The React dashboard is the `frontend` container: nginx serves the built app and forwards `/api/*` to Wing A, so the browser only talks to one address — open **http://localhost:3000** (`FRONTEND_PORT=3100 docker compose up` to use another port; `npm run dev` also wants 3000, so stop one of them). Your Alpaca free plan allows one live stream per account, so only one running copy of Wing A (this stack *or* a cloud deployment) can receive prices at a time; the second shows the gateway as DOWN and logs `connection limit exceeded`.
 
-Wing A persists its SQLite trade-history database on the `wing_a_data` volume (`/app/data/wing_a_trades.db`), and locally in `wing-a/data/wing_a_trades.db` (`WING_A_DB_PATH`). Wing B's database runs in an isolated PostgreSQL 16 container (`wing-b-db`, built from `wing-bb/docker/db.Dockerfile` + `wing-bb/db/init.sql`, persisted on `wing_b_db_data`) on a dedicated `wing_b_net` bridge network — Wing A (`wing_a_net`) has no network route to `wing-b-db`, enforcing the file-contract boundary via the `signals` volume. To run only Wing B's containerized database while running scripts on the host: `docker compose up -d wing-b-db` and export `DATABASE_URL=postgresql+psycopg2://wingb:wingb@localhost:5435/wingb_analytics`.
+Each wing has its own dedicated Alpine+SQLite container and isolated volume:
+- **`wing-a-db`** (`wing-a/docker/db.Dockerfile`, volume `wing_a_db_data` at `/db/wing_a_trades.db`, network `wing_a_net`) initializes Wing A's 9 3NF tables and 6 views in WAL mode, verifies foreign keys, runs healthchecks, and performs passive WAL checkpoints. Inspect with `docker compose exec wing-a-db sqlite3 /db/wing_a_trades.db`.
+- **`wing-b-db`** (`wing-bb/docker/db.Dockerfile`, volume `wing_b_db_data` at `/db/wing_b.db`, network `wing_b_net`) initializes Wing B's 11 3NF tables and 5 point-in-time views in WAL mode, completely isolated from Wing A (`wing_a_net` has no route or volume shared with `wing-b-db` beyond the `signals` file-contract volume). Inspect with `docker compose exec wing-b-db sqlite3 /db/wing_b.db`.
 
 ### Deploy to AWS (Terraform + Ansible)
 

@@ -1,27 +1,52 @@
-# docker-compose.yml — the full containerized Dualis stack.
+# docker-compose.yml — the full containerized Dualis stack (100% SQLite).
 #
-# Network & Storage Isolation:
-#   - Wing A (`engine`, `wing-a`, `frontend`) runs on `wing_a_net` and persists
-#     execution history in Wing A's mandatory local SQLite store (`wing_a_data`).
-#   - Wing B (`wing-b-db`, `wing-b`, `wing-b-dashboard`) runs on `wing_b_net`
-#     with its own isolated 3NF PostgreSQL container (`wing-b-db`, persisted in
-#     `wing_b_db_data`). Wing A has zero network path to `wing-b-db`.
-#   - The ONLY bridge between the two wings is the shared `signals` volume
-#     (Wing B writes systematic AlphaSignal JSON files; Wing A polls them).
+# Dedicated Isolated SQLite Containers & Networks:
+#   - Wing A (`wing-a-db`, `engine`, `wing-a`, `frontend`) runs on `wing_a_net`.
+#     `wing-a-db` is Wing A's dedicated SQLite container: it initializes the
+#     3NF execution schema & views in WAL mode on `wing_a_db_data` (`/db/wing_a_trades.db`),
+#     maintains passive WAL checkpoints, and provides direct CLI access:
+#       docker compose exec wing-a-db sqlite3 /db/wing_a_trades.db
+#
+#   - Wing B (`wing-b-db`, `wing-b`, `wing-b-dashboard`) runs on `wing_b_net`.
+#     `wing-b-db` is Wing B's dedicated SQLite container: it initializes the
+#     3NF market/SEC/macro/ML-run schema & point-in-time views in WAL mode on
+#     `wing_b_db_data` (`/db/wing_b.db`), isolated completely from Wing A:
+#       docker compose exec wing-b-db sqlite3 /db/wing_b.db
+#
+#   - Because SQLite is an embedded file engine rather than a TCP server, each
+#     wing mounts ONLY its own wing's SQLite volume in WAL mode while its
+#     `*-db` container owns schema initialization, FK verification, healthchecks,
+#     and WAL maintenance. The ONLY bridge between the two wings is `signals`.
 #
 # Endpoints:
 #   - Wing A Execution Dashboard (React/nginx): http://localhost:3000  (FRONTEND_PORT)
 #   - Wing A FastAPI Snapshot API:              http://localhost:8000
 #   - Wing B ML Training & Monitoring Studio:   http://localhost:8501  (WING_B_DASHBOARD_PORT)
-#   - Wing B PostgreSQL (host debug access):    localhost:5435         (WING_B_DB_PORT)
 #
 # Usage:
-#   docker compose up --build          # build + start everything
-#   docker compose up -d wing-b-db     # start only Wing B's isolated Postgres DB
-#   docker compose logs -f wing-b      # tail one service
-#   docker compose down -v             # stop and wipe persisted volumes
+#   docker compose up --build                              # build + start all 7 containers
+#   docker compose exec wing-a-db sqlite3 /db/wing_a_trades.db ".tables"
+#   docker compose exec wing-b-db sqlite3 /db/wing_b.db ".tables"
+#   docker compose down -v                                 # stop and wipe persisted volumes
 
 services:
+
+  # ── Wing A Database: dedicated isolated 3NF SQLite container ─────────────
+  wing-a-db:
+    build:
+      context: ./wing-a
+      dockerfile: docker/db.Dockerfile
+    networks:
+      - wing_a_net
+    environment:
+      SQLITE_DB_PATH: /db/wing_a_trades.db
+    volumes:
+      - wing_a_db_data:/db
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/.sqlite_ready && sqlite3 -cmd '.timeout 5000' /db/wing_a_trades.db 'SELECT COUNT(*) FROM sqlite_master;' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   # ── The C++ matching engine (Wing A network only) ────────────────────────
   engine:
@@ -42,17 +67,19 @@ services:
     depends_on:
       engine:
         condition: service_started
+      wing-a-db:
+        condition: service_healthy
     networks:
       - wing_a_net
     env_file:
       - ./wing-a/.env      # ALPACA_API_KEY / ALPACA_SECRET_KEY
     environment:
       ZMQ_ENGINE_HOST: engine                                        # see config/settings.py
-      WING_A_DB_PATH: /app/data/wing_a_trades.db                     # mandatory SQLite trade history
+      WING_A_DB_PATH: /db/wing_a_trades.db                           # mandatory SQLite trade history
       LOCAL_SIGNAL_DIR: /data/signals   # note the /signals suffix — see wing-b's LOCAL_SIGNAL_DIR below
     volumes:
+      - wing_a_db_data:/db
       - signals:/data
-      - wing_a_data:/app/data
     ports:
       - "8000:8000"   # FastAPI dashboard API — point the host-run React dashboard here
 
@@ -67,7 +94,7 @@ services:
     ports:
       - "${FRONTEND_PORT:-3000}:80"
 
-  # ── Wing B Database: isolated 3NF PostgreSQL container (Wing B net only) ─
+  # ── Wing B Database: dedicated isolated 3NF SQLite container ─────────────
   wing-b-db:
     build:
       context: ./wing-bb
@@ -75,18 +102,14 @@ services:
     networks:
       - wing_b_net
     environment:
-      POSTGRES_USER: ${WING_B_DB_USER:-wingb}
-      POSTGRES_PASSWORD: ${WING_B_DB_PASSWORD:-wingb}
-      POSTGRES_DB: ${WING_B_DB_NAME:-wingb_analytics}
+      SQLITE_DB_PATH: /db/wing_b.db
     volumes:
-      - wing_b_db_data:/var/lib/postgresql/data
-    ports:
-      - "${WING_B_DB_PORT:-5435}:5432"
+      - wing_b_db_data:/db
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${WING_B_DB_USER:-wingb} -d ${WING_B_DB_NAME:-wingb_analytics}"]
+      test: ["CMD-SHELL", "test -f /tmp/.sqlite_ready && sqlite3 -cmd '.timeout 5000' /db/wing_b.db 'SELECT COUNT(*) FROM sqlite_master;' >/dev/null"]
       interval: 5s
       timeout: 5s
-      retries: 12
+      retries: 10
 
   # ── Wing B: ETL once, then score on a loop (docker/entrypoint.sh) ────────
   wing-b:
@@ -101,14 +124,15 @@ services:
     env_file:
       - ./wing-bb/.env     # FRED_API_KEY
     environment:
-      DATABASE_URL: postgresql+psycopg2://${WING_B_DB_USER:-wingb}:${WING_B_DB_PASSWORD:-wingb}@wing-b-db:5432/${WING_B_DB_NAME:-wingb_analytics}
+      DATABASE_URL: sqlite:////db/wing_b.db
       LOCAL_SIGNAL_DIR: /data          # signal_writer.py appends "signals/<source>/..." itself
       MODEL_CACHE_DIR: /app/data/models
       SCORE_INTERVAL_S: "30"
       ALLOW_SYNTHETIC_DATA: "false"    # same "fail loudly, don't fake data" default as local runs
     volumes:
-      - signals:/data
+      - wing_b_db_data:/db
       - wing_b_models:/app/data/models
+      - signals:/data
 
   # ── Wing B Streamlit ML Training & Monitoring Studio ─────────────────────
   wing-b-dashboard:
@@ -130,12 +154,13 @@ services:
     env_file:
       - ./wing-bb/.env
     environment:
-      DATABASE_URL: postgresql+psycopg2://${WING_B_DB_USER:-wingb}:${WING_B_DB_PASSWORD:-wingb}@wing-b-db:5432/${WING_B_DB_NAME:-wingb_analytics}
+      DATABASE_URL: sqlite:////db/wing_b.db
       LOCAL_SIGNAL_DIR: /data
       MODEL_CACHE_DIR: /app/data/models
     volumes:
-      - signals:/data
+      - wing_b_db_data:/db
       - wing_b_models:/app/data/models
+      - signals:/data
     ports:
       - "${WING_B_DASHBOARD_PORT:-8501}:8501"
 
@@ -146,7 +171,7 @@ networks:
     driver: bridge
 
 volumes:
-  wing_a_data:     # persists Wing A's mandatory SQLite database across container restarts
-  wing_b_db_data:  # persists Wing B's isolated 3NF PostgreSQL database
+  wing_a_db_data:  # Wing A's isolated 3NF SQLite volume (/db/wing_a_trades.db)
+  wing_b_db_data:  # Wing B's isolated 3NF SQLite volume (/db/wing_b.db)
   wing_b_models:   # shares cached valuation_bundle.joblib between wing-b and wing-b-dashboard
   signals:         # shared between wing-b (writer) and wing-a (poller)

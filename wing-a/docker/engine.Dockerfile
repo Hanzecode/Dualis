@@ -51,6 +51,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/build/quantcore /usr/local/bin/quantcore
+WORKDIR /app
+RUN mkdir -p /app/logs
 
 # 5557 = PUSH/PULL (orders + market depth in), 5556 = PUB/SUB (fills out)
 EXPOSE 5556 5557

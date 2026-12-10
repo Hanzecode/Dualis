@@ -17,7 +17,7 @@ Production-grade React + TypeScript dashboard for the QuantCore Wing A execution
 
 ```
 src/
-  api/client.ts                  ← fetch wrappers + mock data
+  api/client.ts                  ← fetch wrappers (no mock fallback)
   store/dashboardStore.ts        ← Zustand store + polling logic
   hooks/usePolling.ts            ← 2s polling hook
   types/index.ts                 ← all TypeScript interfaces
@@ -44,10 +44,7 @@ npm install
 # 2. Copy env config
 cp .env.example .env
 
-# 3. Run with mock data (no API needed)
-VITE_MOCK=true npm run dev
-
-# 4. Run against real API (start FastAPI first)
+# 3. Run against real API (start FastAPI first)
 uvicorn dashboard.api:app --reload --port 8000
 npm run dev
 ```
@@ -79,7 +76,6 @@ def get_zmq() -> ZmqState:
 | Variable | Default | Description |
 |---|---|---|
 | `VITE_API_URL` | `http://localhost:8000` | FastAPI base URL |
-| `VITE_MOCK` | `false` | Use mock data instead of API |
 | `VITE_POLL_INTERVAL` | `2000` | Polling cadence (ms) |
 
 ## Build for production

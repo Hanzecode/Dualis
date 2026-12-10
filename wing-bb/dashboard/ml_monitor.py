@@ -459,35 +459,69 @@ def build_signal_monitor_table(scored_df: pd.DataFrame) -> pd.DataFrame:
     return df[cols].sort_values("signal", ascending=False, na_position="last").reset_index(drop=True)
 
 
-def inspect_recent_signal_files(limit: int = 25) -> pd.DataFrame:
-    """Inspect recent JSON signal files emitted by the ML scorer on disk."""
-    model_dir = Path(LOCAL_SIGNAL_DIR) / "signals" / "model"
+def _parse_signal_payload_row(name: str, raw_text: str, now: datetime) -> dict[str, Any]:
+    payload = json.loads(raw_text)
+    gen_str = str(payload.get("generated_at", ""))
+    gen_dt = datetime.fromisoformat(gen_str.replace("Z", "+00:00"))
+    age_s = max(0.0, (now - gen_dt).total_seconds())
+    return {
+        "file": name,
+        "symbol": payload.get("symbol"),
+        "signal": payload.get("signal"),
+        "confidence": payload.get("confidence"),
+        "target_qty": payload.get("target_qty"),
+        "generated_at": gen_str,
+        "age_s": round(age_s, 1),
+        "wing_a_status": (
+            "FRESH (≤300s)" if age_s <= WING_A_STALENESS_LIMIT_S else "STALE (>300s)"
+        ),
+    }
+
+
+def inspect_recent_signal_files(limit: int = 25, *, s3_client: Any = None) -> pd.DataFrame:
+    """Inspect recent JSON signals emitted by the ML scorer (from S3 or local disk)."""
+    import os
+    from common.signal_writer import _get_s3_client
+
+    now = datetime.now(timezone.utc)
+    bucket = os.getenv("SIGNALS_BUCKET", "").strip()
+    prefix_root = os.getenv("SIGNALS_PREFIX", "signals").strip("/") or "signals"
+
+    if bucket:
+        client = s3_client if s3_client is not None else _get_s3_client()
+        s3_prefix = f"{prefix_root}/model/"
+        objects: list[dict[str, Any]] = []
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": s3_prefix}
+            if token:
+                kwargs["ContinuationToken"] = token
+            resp = client.list_objects_v2(**kwargs)
+            for obj in resp.get("Contents", []) or []:
+                if str(obj.get("Key", "")).endswith(".json"):
+                    objects.append(obj)
+            if not resp.get("IsTruncated"):
+                break
+            token = resp.get("NextContinuationToken")
+
+        objects.sort(key=lambda o: o["LastModified"], reverse=True)
+        rows: list[dict[str, Any]] = []
+        for obj in objects[:limit]:
+            key = obj["Key"]
+            body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8")
+            rows.append(_parse_signal_payload_row(Path(key).name, body, now))
+        return pd.DataFrame(rows)
+
+    local_root = os.getenv("LOCAL_SIGNAL_DIR", LOCAL_SIGNAL_DIR)
+    model_dir = Path(local_root) / prefix_root / "model"
     if not model_dir.exists():
         return pd.DataFrame()
 
     files = sorted(model_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
-    now = datetime.now(timezone.utc)
-    rows: list[dict[str, Any]] = []
+    rows = []
     for path in files:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            gen_str = str(payload.get("generated_at", ""))
-            gen_dt = datetime.fromisoformat(gen_str.replace("Z", "+00:00"))
-            age_s = max(0.0, (now - gen_dt).total_seconds())
-            rows.append(
-                {
-                    "file": path.name,
-                    "symbol": payload.get("symbol"),
-                    "signal": payload.get("signal"),
-                    "confidence": payload.get("confidence"),
-                    "target_qty": payload.get("target_qty"),
-                    "generated_at": gen_str,
-                    "age_s": round(age_s, 1),
-                    "wing_a_status": (
-                        "FRESH (≤300s)" if age_s <= WING_A_STALENESS_LIMIT_S else "STALE (>300s)"
-                    ),
-                }
-            )
+            rows.append(_parse_signal_payload_row(path.name, path.read_text(encoding="utf-8"), now))
         except Exception:
             continue
     return pd.DataFrame(rows)

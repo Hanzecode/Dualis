@@ -329,16 +329,16 @@ def get_pnl() -> PnLState:
 def get_fills(limit: int = 20) -> list[Fill]:
     out = []
     for f in reversed(_latest_fills[-limit:]):
-        ts_ms = f.get("timestamp_ms", 0)
-        # our_side = side of OUR position change (taker_side is the synthetic
-        # market order crossing our resting limit — the opposite of ours).
-        raw_side = f.get("our_side", "BUY")
+        ts_ms = int(f["timestamp_ms"])
+        raw_side = f["our_side"]
+        if raw_side not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid fill our_side={raw_side!r}")
         out.append(Fill(
-            id=str(f.get("trade_id", "")),
+            id=str(f["trade_id"]),
             side="buy" if raw_side == "BUY" else "sell",
-            ticker=f.get("symbol", ""),
-            qty=int(f.get("quantity", 0)),
-            price=round(f.get("price_bps", 0) / 10_000.0, 2),
+            ticker=f["symbol"],
+            qty=int(f["quantity"]),
+            price=round(int(f["price_bps"]) / 10_000.0, 2),
             timestamp=datetime.utcfromtimestamp(ts_ms / 1000).strftime("%H:%M:%S") if ts_ms else "",
             source="alpaca_feed",
         ))

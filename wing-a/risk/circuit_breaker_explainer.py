@@ -287,6 +287,19 @@ class CircuitBreakerExplainer:
             postmortem = call_claude(prompt)
             elapsed    = time.monotonic() - start
 
+            # ── Write to file first (survives process restart) ───────────────
+            ts_str = ctx.halt_time.strftime("%Y%m%d_%H%M%S")
+            path = f"logs/halt_postmortem_{ts_str}.txt"
+            os.makedirs("logs", exist_ok=True)
+            with open(path, "w") as f:
+                f.write("QUANTCORE HALT POST-MORTEM\n")
+                f.write(f"Generated: {ctx.halt_time.isoformat()}\n")
+                f.write(f"Daily PnL: ${ctx.daily_pnl_usd:+.2f}\n\n")
+                f.write(postmortem)
+            logger.info("Post-mortem written to %s", path)
+
+            # Set last_postmortem after file persistence so callers/tests
+            # polling last_postmortem observe the completed file on disk.
             self.last_postmortem = postmortem
 
             # ── Push to dashboard WebSocket (browser updates in real time) ──
@@ -296,7 +309,7 @@ class CircuitBreakerExplainer:
             except Exception:
                 pass   # Dashboard may not be running in test environments
 
-            # ── Fire on_complete callback (e.g. main.py logs it to Slack) ──
+            # ── Fire on_complete callback (e.g. main.py logs it to SQLite) ──
             if on_complete:
                 try:
                     on_complete(postmortem)
@@ -309,17 +322,6 @@ class CircuitBreakerExplainer:
                 "\n%s\n  CIRCUIT BREAKER POST-MORTEM  (%.1fs)\n%s\n%s\n%s",
                 sep, elapsed, sep, postmortem, sep
             )
-
-            # ── Write to file (survives process restart) ─────────────────────
-            ts_str = ctx.halt_time.strftime("%Y%m%d_%H%M%S")
-            path = f"logs/halt_postmortem_{ts_str}.txt"
-            os.makedirs("logs", exist_ok=True)
-            with open(path, "w") as f:
-                f.write("QUANTCORE HALT POST-MORTEM\n")
-                f.write(f"Generated: {ctx.halt_time.isoformat()}\n")
-                f.write(f"Daily PnL: ${ctx.daily_pnl_usd:+.2f}\n\n")
-                f.write(postmortem)
-            logger.info("Post-mortem written to %s", path)
 
             # ── Optional: Slack webhook ───────────────────────────────────────
             slack_url = getattr(self._cfg, "slack_webhook_url", None)
@@ -420,13 +422,21 @@ def build_halt_context(
 
     fill_records = []
     for f in recent_fills:
+        if "our_side" not in f or f["our_side"] not in ("BUY", "SELL"):
+            raise ValueError(f"Fill payload missing valid 'our_side': {f!r}")
+        if "price_dollars" in f:
+            price_usd = float(f["price_dollars"])
+        elif "price_bps" in f:
+            price_usd = int(f["price_bps"]) / 10_000.0
+        else:
+            raise ValueError(f"Fill payload missing price_dollars/price_bps: {f!r}")
         fill_records.append(FillRecord(
-            symbol=f.get("symbol", ""),
-            side=f.get("taker_side", "BUY"),      # taker_side now in fill JSON (bug fix)
-            quantity=int(f.get("quantity", 0)),
-            price_usd=float(f.get("price_dollars", 0)),
-            realised_pnl=0.0,                      # Available from PnLTracker if needed
-            timestamp_ms=int(f.get("timestamp_ms", 0)),
+            symbol=f["symbol"],
+            side=f["our_side"],
+            quantity=int(f["quantity"]),
+            price_usd=price_usd,
+            realised_pnl=float(f.get("realised_pnl_usd", 0.0)),
+            timestamp_ms=int(f["timestamp_ms"]),
         ))
 
     return HaltContext(

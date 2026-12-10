@@ -62,6 +62,10 @@ class AlpacaFeed:
         self._running = False
 
     def start(self) -> None:
+        if not self._cfg.alpaca.api_key.strip() or not self._cfg.alpaca.api_secret.strip():
+            raise RuntimeError(
+                "ALPACA_API_KEY and ALPACA_SECRET_KEY are required to start AlpacaFeed."
+            )
         self._running = True
         self._thread = threading.Thread(
             target=self._run_ws,

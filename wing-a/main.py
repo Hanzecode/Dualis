@@ -217,7 +217,15 @@ class WingA:
             self._fill_buffer = self._fill_buffer[-self._FILL_BUFFER_MAX:]
 
         matched_order_id = self.order_manager.on_fill(fill)
-        self.pnl_tracker.on_fill(fill, order_id=matched_order_id)
+        realised_usd = self.pnl_tracker.on_fill(fill, order_id=matched_order_id)
+        if fill["symbol"] in settings.symbols:
+            self.risk_gate.on_fill(
+                symbol=fill["symbol"],
+                side=fill["our_side"],
+                qty=int(fill["quantity"]),
+                price_usd=int(fill["price_bps"]) / 10_000.0,
+                realised_pnl_usd=realised_usd,
+            )
         dashboard_api.update_fill(fill)
 
     def _on_order_rejected(
@@ -322,12 +330,8 @@ class WingA:
         self.portfolio.on_signal(signal)
 
     def _on_position_update(self, symbol: str, net_qty: int, avg_cost_bps: int) -> None:
-        """Called by PnLTracker after each fill — updates downstream components."""
+        """Called by PnLTracker after each fill — updates portfolio position state."""
         self.portfolio.update_position(symbol, net_qty, avg_cost_bps)
-        self.risk_gate.on_fill(
-            symbol=symbol, side="BUY",   # Simplified — see audit gaps
-            qty=0, price_usd=0.0, realised_pnl_usd=0.0
-        )
 
     def _on_pnl_update(self, symbol: str, realised_usd: float, unrealised_usd: float) -> None:
         """Called by PnLTracker — forwards to dashboard API."""

@@ -22,7 +22,7 @@ It covers the stack end to end: **ML-based alpha modeling with an interactive St
 
 There are two service boundaries, and they use different transports on purpose:
 
-- **Wing B → Wing A: a polled local file directory** (`wing-bb/signals_out/signals/`). Wing B writes one JSON file per signal; Wing A polls the directory. This is the research/execution decoupling — neither side needs the other to be running.
+- **Wing B → Wing A: AWS S3 in cloud (`SIGNALS_BUCKET`) or a polled local file directory in dev** (`wing-bb/signals_out/signals/`). Wing B writes one JSON object/file per signal; Wing A polls the S3 bucket (authenticated via EC2 IAM roles) or local directory. This is the research/execution decoupling — Wing A and Wing B deploy on independent machines, and neither side needs the other to be running.
 - **Inside Wing A: ZeroMQ** between the Python execution layer and the C++ engine — PUSH/PULL for orders (and market-depth updates) going in, PUB/SUB for fills coming back. This is the low-latency hot path.
 
 The two wings:
@@ -63,7 +63,7 @@ graph TD
         SCORE --> WRITER
     end
 
-    SIGDIR[("wing-bb/signals_out/signals/*.json<br/>the contract")]
+    SIGDIR[("S3 Bucket (SIGNALS_BUCKET)<br/>or local signals_out/signals/*.json<br/>the contract")]
     WRITER -- "writes AlphaSignal JSON" --> SIGDIR
 
     subgraph WingA["WING A — Portfolio Construction & Execution (Python)"]
@@ -141,7 +141,7 @@ Wing B owns data processing, systematic ML modeling, and model-training observab
 
 Rather than hardcoding joins and filters in Python, the ETL loads these clean domain tables into SQLite (`wing_b_local.db` locally, or `/db/wing_b.db` in the isolated `wing-b-db` container) and leaves dataset assembly to **SQL views** in `wing-bb/common/views.sql` (`v_macro_factors` → `v_weekly_pit_panel` → `v_training_dataset`, `v_scoring_universe`, and the `sector_fundamentals` view). The SQL layer performs the point-in-time backward as-of joins (`sec.available_date <= as_of_date`, `macro.available_date < as_of_date`), CPI YoY calculation, `pe_ratio = close / ttm_eps`, and `log_pe` target filtering — so data rules, exclusions, or feature filters can be modified directly in SQL without rewriting Python ETL code.
 
-If live fetching fails, `fetch_prices` and `fetch_sec_quarterly_fundamentals` **raise** rather than silently substituting fake data. Set `ALLOW_SYNTHETIC_DATA=true` to opt into synthetic data for offline/demo runs.
+If live fetching fails (missing `FRED_API_KEY`, unreachable SEC EDGAR / yfinance / FRED endpoint, or any ticker/series returning empty or incomplete data), `fetch_prices`, `fetch_sec_quarterly_fundamentals`, and `fetch_macro` **raise immediately** — there is no synthetic or mock data fallback anywhere in the runtime pipeline.
 
 ### 2. SQL-driven ML alpha generation
 
@@ -239,44 +239,44 @@ The C++ side also tracks positions and realised PnL from fills (`on_trade`, usin
 ### 5. Fills, PnL, and the live dashboard
 
 - **Fill return path** — the engine publishes each fill as `fills {json}` on a PUB socket. `gateway/fill_subscriber.py` receives it and `main.py` fans it out to the order manager, the PnL tracker, and the dashboard state.
-- **`pnl/tracker.py`** — keeps positions (VWAP cost basis), realised and unrealised PnL, and a **synthetic cash ledger**: it starts at `STARTING_CASH_USD` (default $50,000), is debited on our buys and credited on our sells, and `equity = cash + marked positions`. Fills, positions, and PnL snapshots are persisted atomically to Wing A's mandatory 3NF SQLite database (`wing-a/db/schema.sql`, `wing-a/db/views.sql`, default `wing-a/data/wing_a_trades.db`), alongside signals, orders, TWAP slices, and circuit-breaker events.
+- **`pnl/tracker.py`** — keeps positions (VWAP cost basis), realised and unrealised PnL, and a **paper-trading cash ledger**: it starts at `STARTING_CASH_USD` (default $50,000), is debited on our buys and credited on our sells, and `equity = cash + marked positions`. Fills, positions, and PnL snapshots are persisted atomically to Wing A's mandatory 3NF SQLite database (`wing-a/db/schema.sql`, `wing-a/db/views.sql`, default `wing-a/data/wing_a_trades.db`), alongside signals, orders, TWAP slices, and circuit-breaker events.
 - **Dashboard** — `dashboard/api.py` is a **read-only** FastAPI app (GET endpoints only, port 8000) and the React app (Vite, port 3000) polls `/api/snapshot` every 2 s through a Zustand store. The Overview screen shows headline metrics (session PnL, open orders, drawdown), a top-of-book **order book** panel, a **risk** panel rendering each limit as a utilisation bar, a **PnL** panel (session / realised / unrealised, cash and equity, intraday chart), and a scrolling **fill feed**. Every panel is labelled with the backend file that produces its data. If the API is unreachable, the dashboard shows an error banner — it never falls back to mock data — and metrics that aren't implemented (portfolio β, ZMQ latency) show "—" rather than an invented number. It is a monitoring tool: there are no controls for cancelling orders or changing limits.
 
 ---
 
-## Optional Infrastructure
+## Cloud & Container Deployment (Split Wing A / Wing B Stacks)
 
-Nothing is required to run the system directly on your machine (see Getting Started). Two optional layers sit on top.
+In production, Wing A and Wing B are deployed independently onto two separate EC2 instances rather than sharing a single Docker Compose host:
 
-### Run everything in containers (Docker Compose)
+- **Provisioning (Terraform)** — provisions the VPC, independent Wing A and Wing B EC2 instances, persistent EBS volumes (`/srv/dualis/data`), security groups, IAM roles (instance profiles + GitHub OIDC), the shared S3 signal bucket (`SIGNALS_BUCKET`), and Amazon ECR repositories (`dualis-wing-a-db`, `dualis-engine`, `dualis-wing-a`, `dualis-frontend`, `dualis-wing-b-db`, `dualis-wing-b`).
+- **CI/CD (GitHub Actions → ECR → Ansible over AWS SSM)** — GitHub Actions runs the C++ and Python test suites, builds versioned Docker images tagged with `IMAGE_TAG`, and publishes them to ECR via OIDC (no long-lived AWS keys). It then invokes Ansible over AWS Systems Manager to mount EBS storage, pull secrets from AWS Secrets Manager into `./wing-a/.env` or `./wing-bb/.env`, deploy the target stack with Docker Compose, verify container healthchecks, and automatically roll back to the previous `IMAGE_TAG` if verification fails.
+- **Cross-instance signal bridge (`SIGNALS_BUCKET`)** — because Wing A and Wing B run on separate hosts, `common/signal_writer.py` (Wing B) uploads `AlphaSignal` JSON objects to `s3://${SIGNALS_BUCKET}/signals/model/...` and `signal_ingestion/ingestor.py` (Wing A) polls the bucket using EC2 IAM instance roles (`boto3`). When `SIGNALS_BUCKET` is unset, both wings use `LOCAL_SIGNAL_DIR` for local development.
 
-The root `docker-compose.yml` runs the whole stack with **100% SQLite** persistence split across dedicated, isolated SQLite containers (`wing-a-db` and `wing-b-db`) — the C++ engine, Wing A's SQLite container (`wing-a-db`), Wing A's Python process (dashboard API on port 8000), Wing A's React dashboard (port 3000), Wing B's SQLite container (`wing-b-db`), Wing B's ETL-then-score loop (`wing-b`), and Wing B's Streamlit ML Training & Monitoring Studio (`wing-b-dashboard`, port 8501):
+### Two Independent Compose Stacks
 
-```bash
-docker compose up --build
-```
+1. **Wing A Execution Stack** (`docker-compose.wing-a.yml` + CI build overlay `docker-compose.wing-a.build.yml`):
+   - `wing-a-db` (`wing-a/docker/db.Dockerfile`) — dedicated 3NF SQLite guardian in WAL mode (`/srv/dualis/data/wing-a-db:/db`).
+   - `engine` (`wing-a/docker/engine.Dockerfile`) — multi-stage C++20 matching engine (`quantcore`, ZeroMQ ports `5556` / `5557`).
+   - `wing-a` (`wing-a/docker/python.Dockerfile`) — portfolio sizing, Python risk gate, TWAP slicer, Alpaca WebSocket quote feed, S3 signal poller, and FastAPI backend (`:8000`).
+   - `frontend` (`wing-a/dashboard/Dockerfile`) — React + nginx dashboard (`:80`, proxying `/api/*` and `/health` to `wing-a`).
 
-- The C++ engine is a multi-stage build (`wing-a/docker/engine.Dockerfile`): a full toolchain image compiles it, and only the binary and its runtime libraries are copied into the final image.
-- Each container has its own filesystem, so Wing B and Wing A share the signal files through a named volume (`signals`, mounted at `/data`). Wing A reaches the engine by service name (`ZMQ_ENGINE_HOST=engine`) instead of `localhost`.
-- Secrets are read from the existing `wing-a/.env` and `wing-bb/.env`; they are not baked into any image.
-- The React dashboard is the `frontend` container: nginx serves the built app and forwards `/api/*` to Wing A, so the browser only talks to one address — open **http://localhost:3000** (`FRONTEND_PORT=3100 docker compose up` to use another port; `npm run dev` also wants 3000, so stop one of them). Your Alpaca free plan allows one live stream per account, so only one running copy of Wing A (this stack *or* a cloud deployment) can receive prices at a time; the second shows the gateway as DOWN and logs `connection limit exceeded`.
-
-Each wing has its own dedicated Alpine+SQLite container and isolated volume:
-- **`wing-a-db`** (`wing-a/docker/db.Dockerfile`, volume `wing_a_db_data` at `/db/wing_a_trades.db`, network `wing_a_net`) initializes Wing A's 9 3NF tables and 6 views in WAL mode, verifies foreign keys, runs healthchecks, and performs passive WAL checkpoints. Inspect with `docker compose exec wing-a-db sqlite3 /db/wing_a_trades.db`.
-- **`wing-b-db`** (`wing-bb/docker/db.Dockerfile`, volume `wing_b_db_data` at `/db/wing_b.db`, network `wing_b_net`) initializes Wing B's 11 3NF tables and 5 point-in-time views in WAL mode, completely isolated from Wing A (`wing_a_net` has no route or volume shared with `wing-b-db` beyond the `signals` file-contract volume). Inspect with `docker compose exec wing-b-db sqlite3 /db/wing_b.db`.
-
-### Deploy to AWS (Terraform + Ansible)
-
-`terraform/` provisions one EC2 instance and a security group (SSH and the dashboard API, restricted to a CIDR you supply) and writes `ansible/inventory.ini`; `ansible/playbook.yml` then installs Docker on that instance, clones this repo, copies the two `.env` files over SSH, and runs `docker compose up -d --build`. AWS credentials come from the standard credential chain (`aws configure`), never from the `.tf` files.
+2. **Wing B Analytics & ML Stack** (`docker-compose.wing-b.yml` + CI build overlay `docker-compose.wing-b.build.yml`):
+   - `wing-b-db` (`wing-bb/docker/db.Dockerfile`) — dedicated 3NF SQLite guardian in WAL mode (`/srv/dualis/data/wing-b-db:/db`).
+   - `wing-b` (`wing-bb/docker/python.Dockerfile`) — point-in-time ETL pass followed by the systematic ML scoring loop (`SCORE_INTERVAL_S=30`), persisting trained model artifacts on `/srv/dualis/data/wing-b-models:/app/data/models` and publishing signals to `s3://${SIGNALS_BUCKET}/signals/model/`.
+   - `wing-b-dashboard` (`dualis-wing-b` image with Streamlit entrypoint) — ML Training & Monitoring Studio (`:8501`).
 
 ```bash
-cd terraform
-terraform plan  -var="allowed_cidr=$(curl -s https://checkip.amazonaws.com)/32"
-terraform apply -var="allowed_cidr=$(curl -s https://checkip.amazonaws.com)/32"
-cd ../ansible && ansible-playbook playbook.yml
-```
+# CI build & push (GitHub Actions)
+docker compose -f docker-compose.wing-a.yml -f docker-compose.wing-a.build.yml build
+docker compose -f docker-compose.wing-a.yml -f docker-compose.wing-a.build.yml push
 
-Status: the Terraform configuration is validated (`terraform validate`) and the Docker stack has been run end to end locally, but the AWS deployment itself has not yet been applied against a real account. Run `terraform destroy` with the same variables when you are done to stop paying for the instance.
+docker compose -f docker-compose.wing-b.yml -f docker-compose.wing-b.build.yml build
+docker compose -f docker-compose.wing-b.yml -f docker-compose.wing-b.build.yml push
+
+# EC2 deployment (Ansible via SSM)
+docker compose -f docker-compose.wing-a.yml pull && docker compose -f docker-compose.wing-a.yml up -d --wait
+docker compose -f docker-compose.wing-b.yml pull && docker compose -f docker-compose.wing-b.yml up -d --wait
+```
 
 ## Getting Started
 
@@ -299,7 +299,7 @@ Create two `.env` files (both git-ignored):
 - `wing-a/.env` — `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` (market-data feed only)
 - `wing-bb/.env` — `FRED_API_KEY` (free at fred.stlouisfed.org)
 
-Optional overrides: `STARTING_CASH_USD`, `DATABASE_URL`, `ALLOW_SYNTHETIC_DATA`, `SEC_USER_AGENT`, `HISTORY_PERIOD`.
+Optional overrides: `STARTING_CASH_USD`, `DATABASE_URL`, `SEC_USER_AGENT`, `HISTORY_PERIOD`.
 
 The C++ engine needs libzmq, cppzmq, and nlohmann-json (`brew install zeromq cppzmq nlohmann-json`), plus a C++20 compiler.
 
@@ -356,7 +356,6 @@ streamlit run wing-bb/dashboard/app.py
 Listed so they aren't a surprise:
 
 - **Concentration limit is not enforced.** `max_concentration` (40%) is configured on both the Python and C++ side, but neither gate checks it. The C++ `RiskManager` also declares `NOTIONAL_LIMIT`, `CONCENTRATION` and `INVALID_PRICE` reject reasons without implementing them.
-- **The Python gate doesn't see real fills.** `main.py` reports position updates to `RiskGate.on_fill()` with zero quantity/PnL, so the Python gate's position, notional and daily-loss state stays at zero; its order-size and rate-limit checks are live. The C++ gate does track real positions and daily loss from fills.
 - **Rate limits differ** (10/s Python, 50/s C++) — they're configured independently.
 - **Volatility estimate is crude.** It is computed from live quote-tick history and annualised with √252 as if the returns were daily, so it usually lands on the 5% floor. Sizing then differentiates mainly on confidence and price rather than true volatility. Feeding daily realised vol from Wing B's price table would fix it. The $10,000 risk budget is also fixed rather than tied to the cash ledger.
 - **Fills depend on the market crossing our price.** There is no external liquidity, and a limit priced at the mid can sit unfilled.

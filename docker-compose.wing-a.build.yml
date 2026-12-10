@@ -1,0 +1,29 @@
+# docker-compose.wing-a.build.yml — CI/CD image build & ECR push overlay for Wing A.
+#
+# Kept separate from `docker-compose.wing-a.yml` so EC2 deployment hosts only
+# need the production Compose manifest + `.env` (no source tree or build context).
+#
+# GitHub Actions usage (with OIDC ECR login):
+#   docker compose -f docker-compose.wing-a.yml -f docker-compose.wing-a.build.yml build
+#   docker compose -f docker-compose.wing-a.yml -f docker-compose.wing-a.build.yml push
+
+services:
+  wing-a-db:
+    build:
+      context: ./wing-a
+      dockerfile: docker/db.Dockerfile
+
+  engine:
+    build:
+      context: ./wing-a
+      dockerfile: docker/engine.Dockerfile
+
+  wing-a:
+    build:
+      context: ./wing-a
+      dockerfile: docker/python.Dockerfile
+
+  frontend:
+    build:
+      context: ./wing-a/dashboard
+      dockerfile: Dockerfile

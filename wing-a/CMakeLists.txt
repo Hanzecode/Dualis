@@ -106,6 +106,11 @@ add_executable(flat_tests tests/flat_tests.cpp)
 target_link_libraries(flat_tests PRIVATE quantcore_lib)
 add_test(NAME FlatBookTests COMMAND flat_tests)
 
+# ── Test suite 3: Quote-crossing & C++ RiskManager integration ───────────────
+add_executable(crossing_and_risk_tests tests/crossing_and_risk_tests.cpp)
+target_link_libraries(crossing_and_risk_tests PRIVATE quantcore_lib)
+add_test(NAME CrossingAndRiskTests COMMAND crossing_and_risk_tests)
+
 # ── How to build and test ─────────────────────────────────────────────────────
 # mkdir build && cd build
 # cmake ..                                    # configure (Debug by default)

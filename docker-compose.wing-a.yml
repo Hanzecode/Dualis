@@ -1,0 +1,115 @@
+# docker-compose.wing-a.yml — Wing A Execution Stack (EC2 Instance A)
+#
+# Deployed by Ansible (via AWS Systems Manager) onto the dedicated Wing A EC2
+# instance using versioned images published to Amazon ECR by GitHub Actions:
+#   - wing-a-db : Isolated 3NF SQLite guardian (/srv/dualis/data/wing-a-db -> /db)
+#   - engine    : Multithreaded C++20 matching engine (ZeroMQ 5556 PUB / 5557 PULL)
+#   - wing-a    : Python portfolio constructor, risk gate, TWAP slicer, Alpaca WS,
+#                 S3 signal poller (`SIGNALS_BUCKET` via EC2 IAM role), FastAPI (:8000)
+#   - frontend  : React + nginx dashboard (:80 -> proxies /api/* and /health to wing-a)
+#
+# Required environment variables (supplied by Ansible / deployment `.env`):
+#   ECR_REGISTRY   e.g. 123456789012.dkr.ecr.eu-west-2.amazonaws.com
+#   IMAGE_TAG      immutable Git SHA or release tag (enables deterministic rollback)
+#   SIGNALS_BUCKET S3 bucket shared with Wing B for AlphaSignal JSON exchange
+#   AWS_REGION     AWS region for S3 API calls (authenticated via EC2 IAM role)
+#
+# Deploy / update:
+#   docker compose -f docker-compose.wing-a.yml pull
+#   docker compose -f docker-compose.wing-a.yml up -d --wait
+#
+# Rollback to previous image version:
+#   IMAGE_TAG=<previous_tag> docker compose -f docker-compose.wing-a.yml up -d --wait
+
+name: dualis-wing-a
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  wing-a-db:
+    image: ${ECR_REGISTRY:?ECR_REGISTRY is required}/dualis-wing-a-db:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    networks:
+      - wing_a_net
+    logging: *default-logging
+    environment:
+      SQLITE_DB_PATH: /db/wing_a_trades.db
+    volumes:
+      - /srv/dualis/data/wing-a-db:/db
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/.sqlite_ready && sqlite3 -cmd '.timeout 5000' /db/wing_a_trades.db 'SELECT COUNT(*) FROM sqlite_master;' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  engine:
+    image: ${ECR_REGISTRY:?ECR_REGISTRY is required}/dualis-engine:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    networks:
+      - wing_a_net
+    logging: *default-logging
+    expose:
+      - "5556"
+      - "5557"
+    healthcheck:
+      # Passively verify ZeroMQ PUB (5556 = 0x15B4) and PULL (5557 = 0x15B5)
+      # sockets are bound in the kernel table without disrupting ZMTP framing.
+      test: ["CMD-SHELL", "grep -qi '15B4' /proc/net/tcp /proc/net/tcp6 && grep -qi '15B5' /proc/net/tcp /proc/net/tcp6"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  wing-a:
+    image: ${ECR_REGISTRY:?ECR_REGISTRY is required}/dualis-wing-a:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    depends_on:
+      engine:
+        condition: service_healthy
+      wing-a-db:
+        condition: service_healthy
+    networks:
+      - wing_a_net
+    logging: *default-logging
+    env_file:
+      - ./wing-a/.env
+    environment:
+      ZMQ_ENGINE_HOST: engine
+      WING_A_DB_PATH: /db/wing_a_trades.db
+      SIGNALS_BUCKET: ${SIGNALS_BUCKET:?SIGNALS_BUCKET is required}
+      AWS_REGION: ${AWS_REGION:?AWS_REGION is required}
+      AWS_DEFAULT_REGION: ${AWS_REGION:?AWS_REGION is required}
+    volumes:
+      - /srv/dualis/data/wing-a-db:/db
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  frontend:
+    image: ${ECR_REGISTRY:?ECR_REGISTRY is required}/dualis-frontend:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    depends_on:
+      wing-a:
+        condition: service_healthy
+    networks:
+      - wing_a_net
+    logging: *default-logging
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:80/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+networks:
+  wing_a_net:
+    driver: bridge

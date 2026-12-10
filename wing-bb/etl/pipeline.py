@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
-from common.config import BENCHMARK_TICKER, WARMUP_START
+from common.config import BENCHMARK_TICKER, FRED_SERIES, WARMUP_START
 from common.db import engine, load_domain_frames
 from etl.data_sources import (
     fetch_macro,
@@ -46,7 +46,7 @@ def _normalise_price_frame(prices: pd.DataFrame) -> pd.DataFrame:
     if prices is None or prices.empty:
         raise ValueError("Price dataset is empty.")
 
-    required = {"trade_date", "ticker", "sector", "close", "volume"}
+    required = {"trade_date", "ticker", "sector", "close", "adj_close", "volume"}
     missing = required.difference(prices.columns)
     if missing:
         raise ValueError(
@@ -58,10 +58,6 @@ def _normalise_price_frame(prices: pd.DataFrame) -> pd.DataFrame:
     out["ticker"] = out["ticker"].astype("string").str.strip().str.upper()
     out = out[out["ticker"].notna() & out["ticker"].ne("")]
 
-    # Keep the original close as a fallback if adjusted close is unavailable.
-    if "adj_close" not in out.columns:
-        out["adj_close"] = out["close"]
-
     numeric_columns = (
         "open", "high", "low", "close", "adj_close", "volume",
         "dividends", "stock_splits",
@@ -71,8 +67,6 @@ def _normalise_price_frame(prices: pd.DataFrame) -> pd.DataFrame:
             out[column] = np.nan
         out[column] = pd.to_numeric(out[column], errors="coerce")
 
-    # A missing adjusted close can safely fall back to the unadjusted close.
-    out["adj_close"] = out["adj_close"].fillna(out["close"])
     out = out.replace([np.inf, -np.inf], np.nan)
     out = out.dropna(subset=["trade_date", "ticker", "close", "adj_close"])
     out = out[(out["close"] > 0) & (out["adj_close"] > 0)]
@@ -343,10 +337,9 @@ def _validate_weekly_price_links(
 
 
 def _validate_macro_frame(macro: pd.DataFrame) -> None:
-    """Check the FRED/ALFRED columns needed by the 3NF database loader."""
+    """Check the FRED/ALFRED columns and series completeness needed by the 3NF database loader."""
     if macro is None or macro.empty:
-        print("[etl] warning: FRED/ALFRED returned no observations.")
-        return
+        raise ValueError("No FRED/ALFRED macro observations to load.")
 
     required = {"series_id", "available_date", "value"}
     date_columns = {"obs_date", "observation_date"}
@@ -362,6 +355,13 @@ def _validate_macro_frame(macro: pd.DataFrame) -> None:
         raise ValueError(
             "FRED/ALFRED contains observations without available_date; "
             "point-in-time joins would be unreliable."
+        )
+
+    present_series = set(macro["series_id"].dropna().astype(str).str.upper())
+    missing_series = set(FRED_SERIES.keys()).difference(present_series)
+    if missing_series:
+        raise ValueError(
+            f"FRED/ALFRED macro data is missing configured series: {sorted(missing_series)}"
         )
 
 

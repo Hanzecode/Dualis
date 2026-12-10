@@ -46,13 +46,27 @@ class ZmqConfig:
 
 @dataclass
 class SignalConfig:
-    # Local directory where Wing B writes and Wing A reads signal files
+    # S3 bucket for cross-instance signal exchange when Wing A and Wing B run
+    # on independent EC2 hosts. When unset/empty, SignalIngestor polls `signal_dir`.
+    signals_bucket: str = field(
+        default_factory=lambda: os.getenv("SIGNALS_BUCKET", "").strip()
+    )
+    signals_prefix: str = field(
+        default_factory=lambda: os.getenv("SIGNALS_PREFIX", "signals/").lstrip("/")
+    )
+    aws_region: str = field(
+        default_factory=lambda: (
+            os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or ""
+        ).strip()
+    )
+
+    # Local directory where Wing B writes and Wing A reads signal files in local dev
     signal_dir: str = os.getenv(
         "LOCAL_SIGNAL_DIR",
         str(Path(__file__).resolve().parents[2] / "wing-bb" / "signals_out" / "signals")
     )
 
-    # How often to poll the signal directory for new files (seconds)
+    # How often to poll S3 or the local signal directory for new files (seconds)
     poll_interval_s: int = 10
 
     # Reject signals older than this (seconds) — prevents acting on stale data

@@ -1,9 +1,14 @@
 """
-common/signal_writer.py — writes systematic ML signals to local disk in the
-EXACT format Wing A's ingestor.py expects.
+common/signal_writer.py — publishes systematic ML signals in the EXACT JSON
+contract Wing A's ingestor.py expects.
 
-This is the emit path used by the ML scorer (scoring/scorer.py).
-Wing A's ingestor polls this directory, validates the JSON, and emits an AlphaSignal.
+Supports two deployment topologies:
+  1. Cloud / split-EC2 mode (`SIGNALS_BUCKET` set): uploads each signal object
+     to `s3://<SIGNALS_BUCKET>/signals/<source>/<SYMBOL>_<STAMP>_<UUID>.json`
+     using the EC2 instance IAM role via boto3 (no long-lived AWS keys).
+     Fails loudly if the S3 upload fails — never falls back silently to disk.
+  2. Local / single-machine mode (`SIGNALS_BUCKET` unset): writes to
+     `<LOCAL_SIGNAL_DIR>/signals/<source>/<SYMBOL>_<STAMP>_<UUID>.json`.
 
 CONTRACT (must match ingestor.py exactly):
   {
@@ -16,15 +21,36 @@ CONTRACT (must match ingestor.py exactly):
   }
 """
 
-import os
+from __future__ import annotations
+
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
-# Directory where signals are stored on disk.
+# Default directory where signals are stored on local disk when SIGNALS_BUCKET is unset.
 LOCAL_SIGNAL_DIR = os.getenv("LOCAL_SIGNAL_DIR", "signals_out")
+
+_S3_CLIENT: Any = None
+
+
+def _get_s3_client() -> Any:
+    """Lazy-initialize a boto3 S3 client using the standard IAM credential chain."""
+    global _S3_CLIENT
+    if _S3_CLIENT is None:
+        try:
+            import boto3
+        except ImportError as exc:
+            raise ImportError(
+                "SIGNALS_BUCKET is set, but boto3 is not installed. "
+                "Install it with: pip install boto3"
+            ) from exc
+        region = (os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "").strip() or None
+        _S3_CLIENT = boto3.client("s3", region_name=region)
+    return _S3_CLIENT
 
 
 def _iso_utc(dt: datetime | None = None) -> str:
@@ -46,10 +72,10 @@ def build_signal_dict(
     """Assemble ONE signal dict in the ingestor's contract.
 
     Kept separate from the writing so it can be unit-tested and reused
-    by both producers without touching disk.
+    without touching disk or S3.
     """
     return {
-        "symbol":          str(symbol).upper(),   # ingestor uppercases too, but be safe
+        "symbol":          str(symbol).upper(),
         "signal":          round(float(signal), 4),
         "confidence":      round(float(confidence), 4),
         "target_qty":      int(target_qty),
@@ -58,27 +84,50 @@ def build_signal_dict(
     }
 
 
-def write_signal(signal_dict: dict, source: str = "model") -> str:
-    """Write ONE signal to local disk.
+def write_signal(
+    signal_dict: dict,
+    source: str = "model",
+    *,
+    s3_client: Any = None,
+) -> str:
+    """Publish ONE signal to S3 (when SIGNALS_BUCKET is set) or local disk.
 
-    source (default 'model') is encoded in the folder path, not
-    the JSON body — the body must stay exactly the contract.
+    source (default 'model') is encoded in the key/folder path, not
+    the JSON body — the body must stay strictly on contract.
 
-    Returns the local path written.
+    Returns the S3 URI (`s3://bucket/key`) or local file path written.
     """
     symbol = signal_dict["symbol"]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    unique = uuid.uuid4().hex[:8]                       # avoid same-second clashes
-    file_rel = f"signals/{source}/{symbol}_{stamp}_{unique}.json"
+    unique = uuid.uuid4().hex[:8]
+    prefix = os.getenv("SIGNALS_PREFIX", "signals").strip("/") or "signals"
+    file_rel = f"{prefix}/{source}/{symbol}_{stamp}_{unique}.json"
 
     body = json.dumps(signal_dict, indent=2)
 
-    local_path = Path(LOCAL_SIGNAL_DIR) / file_rel
+    bucket = os.getenv("SIGNALS_BUCKET", "").strip()
+    if bucket:
+        client = s3_client if s3_client is not None else _get_s3_client()
+        client.put_object(
+            Bucket=bucket,
+            Key=file_rel,
+            Body=body.encode("utf-8"),
+            ContentType="application/json",
+        )
+        return f"s3://{bucket}/{file_rel}"
+
+    local_dir = os.getenv("LOCAL_SIGNAL_DIR", LOCAL_SIGNAL_DIR)
+    local_path = Path(local_dir) / file_rel
     local_path.parent.mkdir(parents=True, exist_ok=True)
     local_path.write_text(body, encoding="utf-8")
     return str(local_path)
 
 
-def write_signals(signal_dicts: list[dict], source: str = "model") -> list[str]:
-    """Write many signals at once. Returns the list of paths."""
-    return [write_signal(s, source=source) for s in signal_dicts]
+def write_signals(
+    signal_dicts: list[dict],
+    source: str = "model",
+    *,
+    s3_client: Any = None,
+) -> list[str]:
+    """Publish many signals at once. Returns the list of S3 URIs or local paths."""
+    return [write_signal(s, source=source, s3_client=s3_client) for s in signal_dicts]

@@ -1,0 +1,22 @@
+# docker-compose.wing-b.build.yml — CI/CD image build & ECR push overlay for Wing B.
+#
+# Kept separate from `docker-compose.wing-b.yml` so EC2 deployment hosts only
+# need the production Compose manifest + `.env` (no source tree or build context).
+#
+# Note: `wing-b` and `wing-b-dashboard` share the `dualis-wing-b` image, so
+# only `wing-b-db` and `wing-b` declare `build:` blocks.
+#
+# GitHub Actions usage (with OIDC ECR login):
+#   docker compose -f docker-compose.wing-b.yml -f docker-compose.wing-b.build.yml build
+#   docker compose -f docker-compose.wing-b.yml -f docker-compose.wing-b.build.yml push
+
+services:
+  wing-b-db:
+    build:
+      context: ./wing-bb
+      dockerfile: docker/db.Dockerfile
+
+  wing-b:
+    build:
+      context: ./wing-bb
+      dockerfile: docker/python.Dockerfile

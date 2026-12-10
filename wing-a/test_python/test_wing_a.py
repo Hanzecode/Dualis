@@ -59,7 +59,8 @@ def make_signal(symbol="AAPL", signal=0.7, confidence=0.8,
     )
 
 
-def make_fill(symbol="AAPL", qty=100, price_bps=1890000, trade_id=1):
+def make_fill(symbol="AAPL", qty=100, price_bps=1890000, trade_id=1,
+              our_side="BUY", taker_side="SELL"):
     """Build a fill dict matching C++ execution_engine.hpp trade_to_json()."""
     return {
         "trade_id":       trade_id,
@@ -69,6 +70,8 @@ def make_fill(symbol="AAPL", qty=100, price_bps=1890000, trade_id=1):
         "quantity":       qty,
         "maker_order_id": 10,
         "taker_order_id": 11,
+        "our_side":       our_side,
+        "taker_side":     taker_side,
         "timestamp_ms":   int(time.time() * 1000),
     }
 
@@ -185,6 +188,59 @@ class TestSignalIngestor:
         ingestor._poll_once()   # Must not raise
 
         assert len(received) == 0
+
+    def test_s3_signal_ingested_and_expired_objects_skipped(self):
+        """When SIGNALS_BUCKET is configured, SignalIngestor polls S3, skips expired objects, and deduplicates."""
+        import io
+        from signal_ingestion.ingestor import SignalIngestor
+
+        received: List = []
+        cfg = fresh_settings()
+        cfg.signals.signals_bucket = "dualis-signals-prod"
+        cfg.signals.signals_prefix = "signals/"
+
+        now = datetime.now(timezone.utc)
+        fresh_key = "signals/model/AAPL_20261209T180000_abcd1234.json"
+        expired_key = "signals/model/MSFT_20261208T120000_old99999.json"
+
+        fresh_payload = json.dumps({
+            "symbol": "AAPL",
+            "signal": 0.78,
+            "confidence": 0.88,
+            "target_qty": 300,
+            "limit_price_bps": 0,
+            "generated_at": now.isoformat().replace("+00:00", "Z"),
+        }).encode("utf-8")
+
+        fake_s3 = MagicMock()
+        fake_s3.list_objects_v2.return_value = {
+            "IsTruncated": False,
+            "Contents": [
+                {"Key": expired_key, "LastModified": now - timedelta(hours=4)},
+                {"Key": fresh_key, "LastModified": now},
+            ],
+        }
+        fake_s3.get_object.side_effect = lambda Bucket, Key: {
+            "Body": io.BytesIO(fresh_payload)
+        }
+
+        ingestor = SignalIngestor(on_signal=received.append, cfg=cfg, s3_client=fake_s3)
+        ingestor._poll_once()
+
+        assert len(received) == 1
+        assert received[0].symbol == "AAPL"
+        assert received[0].source_file == f"s3://dualis-signals-prod/{fresh_key}"
+        # Expired object must be filtered via LastModified before get_object
+        fake_s3.get_object.assert_called_once_with(
+            Bucket="dualis-signals-prod",
+            Key=fresh_key,
+        )
+
+        # Second poll must not re-fetch or re-emit already seen S3 keys
+        fake_s3.get_object.reset_mock()
+        ingestor._poll_once()
+        assert len(received) == 1
+        fake_s3.get_object.assert_not_called()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -458,6 +514,14 @@ class TestPnLTracker:
         tracker.on_fill(make_fill("TSLA", qty=100, price_bps=2_500_000))
         assert len(pos_updates) == 0
 
+    def test_missing_our_side_raises_loudly(self):
+        """Fills missing our_side/taker_side must raise ValueError instead of defaulting to BUY."""
+        tracker, _, _ = self._make_tracker()
+        bad_fill = make_fill("AAPL", qty=50, price_bps=1_890_000)
+        del bad_fill["our_side"]
+        with pytest.raises(ValueError, match="our_side"):
+            tracker.on_fill(bad_fill)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  FILL SUBSCRIBER TESTS
@@ -509,6 +573,21 @@ class TestFillSubscriber:
 
         assert len(received) == 0
 
+    def test_fill_missing_our_side_rejected(self):
+        """Fill payloads missing our_side or taker_side are rejected rather than fabricated."""
+        from gateway.fill_subscriber import FillSubscriber
+
+        received: List = []
+        cfg = fresh_settings()
+        bad_fill = make_fill("AAPL", qty=50, price_bps=1_890_000)
+        del bad_fill["our_side"]
+
+        with patch("zmq.Context.instance"), patch("zmq.Context"):
+            sub = FillSubscriber(on_fill=received.append, cfg=cfg)
+            sub._handle("fills " + json.dumps(bad_fill))
+
+        assert len(received) == 0
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  ORDER MANAGER TESTS
@@ -552,17 +631,22 @@ class TestOrderManager:
 
     def test_fill_updates_managed_order_state(self):
         """A fill for the right symbol advances the managed order's filled_qty."""
+        from order_manager.manager import OrderState
         from portfolio.constructor import Order
-        mgr, fills, mock_socket = self._make_manager()
+        mgr, _fills, mock_socket = self._make_manager()
 
         order = Order("AAPL", "BUY", "LIMIT", 100, 1_890_000)
         mgr.on_order(order)
 
         fill = make_fill("AAPL", qty=100, price_bps=1_890_000)
-        mgr.on_fill(fill)
+        matched_id = mgr.on_fill(fill)
 
-        # Fill should be forwarded to on_fill callback
-        assert len(fills) == 1
+        assert matched_id is not None
+        with mgr._lock:
+            managed = mgr._orders[matched_id]
+            assert managed.filled_qty == 100
+            assert managed.state == OrderState.FILLED
+        assert mgr.open_order_count == 0
 
     def test_zmq_error_handled_gracefully(self):
         """ZMQ send failure doesn't raise — order is marked rejected."""

@@ -23,6 +23,6 @@ RUN grep -v '^apache-airflow' requirements.txt > requirements.docker.txt \
     && pip install --no-cache-dir -r requirements.docker.txt
 
 COPY . .
-RUN mkdir -p data/models signals_out && chmod +x docker/entrypoint.sh
+RUN mkdir -p data/models data/cache/sec signals_out && chmod +x docker/entrypoint.sh
 
 ENTRYPOINT ["docker/entrypoint.sh"]

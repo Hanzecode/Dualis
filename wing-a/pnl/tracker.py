@@ -113,10 +113,10 @@ class PnLTracker:
         }
         self._last_snapshot_ts: Dict[str, float] = {}
 
-        # Synthetic cash ledger — not backed by any real account. Starts at
-        # cfg.starting_cash_usd and moves only in on_fill(): a BUY fill debits
-        # qty × price, a SELL fill credits it. This is the "wallet" half of
-        # the accounting; PositionState above is the "holdings" half.
+        # Paper-trading cash ledger — starts at cfg.starting_cash_usd and moves
+        # only in on_fill(): a BUY fill debits qty × price, a SELL fill credits
+        # it. This is the "wallet" half of the accounting; PositionState above
+        # is the "holdings" half.
         self._cash_usd: float = cfg.starting_cash_usd
 
     @property
@@ -127,11 +127,11 @@ class PnLTracker:
     def session_id(self) -> str:
         return self._session_id
 
-    def on_fill(self, fill: dict, order_id: Optional[str] = None) -> None:
+    def on_fill(self, fill: dict, order_id: Optional[str] = None) -> float:
         """
         Called by FillSubscriber for every confirmed fill from C++ engine.
         Updates position, computes PnL, persists atomically to SQLite,
-        and notifies downstream callbacks.
+        notifies downstream callbacks, and returns realised PnL in USD.
         """
         symbol         = fill["symbol"]
         qty            = int(fill["quantity"])
@@ -141,18 +141,25 @@ class PnLTracker:
         maker_order_id = fill.get("maker_order_id")
         taker_order_id = fill.get("taker_order_id")
 
+        # our_side (execution_engine.hpp::trade_to_json) is the side of OUR
+        # position change. Require explicit valid sides rather than silently
+        # defaulting to BUY when a payload is malformed.
+        if "our_side" not in fill or "taker_side" not in fill:
+            raise ValueError(
+                f"Fill payload missing required 'our_side'/'taker_side': keys={sorted(fill.keys())}"
+            )
+        side = fill["our_side"]
+        taker_side = fill["taker_side"]
+        if side not in ("BUY", "SELL") or taker_side not in ("BUY", "SELL"):
+            raise ValueError(
+                f"Invalid fill sides: our_side={side!r}, taker_side={taker_side!r}"
+            )
+
         if symbol not in self._positions:
             logger.warning("Fill for unknown symbol %s — skipping", symbol)
-            return
+            return 0.0
 
         pos = self._positions[symbol]
-
-        # our_side (execution_engine.hpp::trade_to_json) is the side of OUR
-        # position change. NOT taker_side: in this engine the taker is the
-        # synthetic market order that crosses our resting limit, i.e. the
-        # opposite of what we did. Missing key defaults to BUY (old payloads).
-        side = fill.get("our_side", "BUY")
-        taker_side = fill.get("taker_side") or ("SELL" if side == "BUY" else "BUY")
 
         realised_bps = pos.apply_fill(side, qty, fill_price_bps)
         realised_usd = realised_bps / 10_000.0
@@ -202,6 +209,7 @@ class PnLTracker:
         # Notify downstream
         self._on_position_update(symbol, pos.net_quantity, pos.avg_cost_bps)
         self._on_pnl_update(symbol, realised_usd, unrealised_usd)
+        return realised_usd
 
     def on_market_price(self, symbol: str, mid_bps: int) -> None:
         """Mark-to-market all positions at current price and periodically snapshot."""
@@ -246,7 +254,7 @@ class PnLTracker:
 
     @property
     def cash_usd(self) -> float:
-        """Remaining synthetic cash — starts at cfg.starting_cash_usd."""
+        """Remaining paper-trading cash — starts at cfg.starting_cash_usd."""
         return self._cash_usd
 
     def equity_usd(self) -> float:

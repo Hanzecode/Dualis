@@ -100,10 +100,25 @@ class FillSubscriber:
             logger.error("FillSubscriber JSON parse error: %s — raw=%r", e, payload[:80])
             return
 
-        # Validate expected fields
-        required = {"trade_id", "symbol", "price_bps", "quantity", "timestamp_ms"}
+        # Validate expected fields — require explicit our_side and taker_side
+        required = {
+            "trade_id",
+            "symbol",
+            "price_bps",
+            "quantity",
+            "our_side",
+            "taker_side",
+            "timestamp_ms",
+        }
         if not required.issubset(fill.keys()):
-            logger.warning("Fill missing fields: %s", required - fill.keys())
+            logger.error("Fill missing required fields: %s", sorted(required - fill.keys()))
+            return
+        if fill["our_side"] not in ("BUY", "SELL") or fill["taker_side"] not in ("BUY", "SELL"):
+            logger.error(
+                "Fill has invalid side values: our_side=%r taker_side=%r",
+                fill.get("our_side"),
+                fill.get("taker_side"),
+            )
             return
 
         logger.debug("Fill received: symbol=%s qty=%d price=$%.2f",

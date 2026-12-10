@@ -30,20 +30,10 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///wing_b_local.db")
 # ── FRED (Federal Reserve Economic Data) ──────────────────────────
 # FRED is the St. Louis Fed's free macro-data service. You need a
 # free API key from https://fred.stlouisfed.org/docs/api/api_key.html
-# Set it as an environment variable:  export FRED_API_KEY=abc123
-# If it's missing, the ETL generates synthetic macro series instead,
-# so the project still runs without any signup.
+# Set it in wing-bb/.env or export FRED_API_KEY=abc123.
+# Missing FRED_API_KEY raises loudly in fetch_macro() — no fake or
+# empty macro fallback is ever substituted.
 FRED_API_KEY = os.getenv("FRED_API_KEY", "")
-
-# ── Synthetic data fallback ────────────────────────────────────────
-# fetch_prices()/fetch_macro() can fall back to a fake random-walk
-# dataset when the real source (yfinance/FRED) fails. That's useful
-# for a demo, but dangerous while you're actually testing the system —
-# a real outage gets silently replaced with plausible-looking fake
-# data instead of surfacing as a bug. Off by default: a real failure
-# now raises. Set to "true" only when you deliberately want the old
-# always-runs demo behaviour back.
-ALLOW_SYNTHETIC_DATA = os.getenv("ALLOW_SYNTHETIC_DATA", "false").lower() == "true"
 
 # Which FRED series we track. Keys are FRED's official series IDs;
 # values are the human-readable names shown on the dashboard.
@@ -89,3 +79,8 @@ SEC_CACHE_DIR = os.getenv("SEC_CACHE_DIR", str(Path(DATA_DIR) / "cache" / "sec")
 WARMUP_START = os.getenv("WARMUP_START", "2014-01-01")
 PANEL_START = os.getenv("PANEL_START", "2016-01-01")
 MODEL_CACHE_DIR = os.getenv("MODEL_CACHE_DIR", str(Path(DATA_DIR) / "models"))
+
+# ── Signal transport (S3 in split-EC2 prod; local dir when unset) ──
+SIGNALS_BUCKET = os.getenv("SIGNALS_BUCKET", "").strip()
+SIGNALS_PREFIX = os.getenv("SIGNALS_PREFIX", "signals").strip("/")
+AWS_REGION = (os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "").strip()

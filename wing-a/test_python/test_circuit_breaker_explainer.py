@@ -472,7 +472,7 @@ class TestBuildHaltContext:
         """daily_pnl_usd and limit_usd must match what's passed in."""
         tracker = self._make_mock_tracker()
         recent_fills = [
-            {"symbol": "AAPL", "taker_side": "BUY",
+            {"symbol": "AAPL", "our_side": "BUY", "taker_side": "SELL",
              "quantity": 100, "price_dollars": 189.0,
              "timestamp_ms": int(time.time() * 1000)}
         ]
@@ -490,11 +490,11 @@ class TestBuildHaltContext:
         assert ctx.market_open_minutes == 30
 
     def test_context_fills_converted_correctly(self):
-        """Fill dicts should be converted to FillRecord objects."""
+        """Fill dicts should be converted to FillRecord objects using our_side."""
         tracker = self._make_mock_tracker()
         now_ms = int(time.time() * 1000)
         fills = [
-            {"symbol": "AAPL", "taker_side": "BUY",
+            {"symbol": "AAPL", "our_side": "SELL", "taker_side": "BUY",
              "quantity": 50, "price_dollars": 189.00,
              "timestamp_ms": now_ms}
         ]
@@ -508,8 +508,25 @@ class TestBuildHaltContext:
 
         assert len(ctx.recent_fills) == 1
         assert ctx.recent_fills[0].symbol == "AAPL"
+        assert ctx.recent_fills[0].side == "SELL"
         assert ctx.recent_fills[0].quantity == 50
         assert ctx.recent_fills[0].price_usd == 189.00
+
+    def test_context_rejects_fill_missing_our_side(self):
+        """build_halt_context must raise ValueError if our_side is omitted."""
+        tracker = self._make_mock_tracker()
+        bad_fills = [
+            {"symbol": "AAPL", "taker_side": "BUY",
+             "quantity": 50, "price_dollars": 189.00,
+             "timestamp_ms": int(time.time() * 1000)}
+        ]
+        with pytest.raises(ValueError, match="our_side"):
+            build_halt_context(
+                daily_pnl_usd=-500.0,
+                limit_usd=1000.0,
+                pnl_tracker=tracker,
+                recent_fills=bad_fills,
+            )
 
     def test_context_positions_bps_converted_to_dollars(self):
         """avg_cost_usd and last_price_usd must be in dollars, not bps."""

@@ -37,12 +37,16 @@ numpy>=1.26.4
 # Containerizing wing-a on its own (docker/python.Dockerfile) surfaced this.
 requests>=2.31.0
 
+# ── AWS S3 — cross-instance signal exchange (SIGNALS_BUCKET via EC2 IAM role) ─
+boto3>=1.34.0
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 python-json-logger==2.0.7       # Structured JSON log lines for CloudWatch
 
 # ── Testing ───────────────────────────────────────────────────────────────────
 pytest==8.2.0
 pytest-asyncio==0.23.6          # async test support for FastAPI tests
+httpx>=0.27.0                   # FastAPI TestClient transport for CI API tests
 
 # ── Dev / type checking (not installed in prod) ───────────────────────────────
 # mypy==1.10.0

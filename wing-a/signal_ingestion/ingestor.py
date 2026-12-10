@@ -1,14 +1,18 @@
 # wing_a/signal_ingestion/ingestor.py
 # ─────────────────────────────────────────────────────────────────────────────
 #  SIGNAL INGESTOR
-#  Polls the local signal directory every N seconds for signal files
-#  written by Wing B's scorer / analyst publisher.
+#  Polls either an AWS S3 bucket (`SIGNALS_BUCKET`, when Wing A and Wing B run
+#  on independent EC2 hosts) or the local signal directory (`LOCAL_SIGNAL_DIR`,
+#  in single-machine local development) every N seconds for signal files
+#  written by Wing B's ML scorer.
 #  Validates each signal (schema, staleness, universe membership).
 #  Emits validated AlphaSignal dataclasses to a callback.
 #
-#  Flow:  Local signals folder (Wing B writes) → poll → validate → AlphaSignal callback
+#  Flow:
+#    - Cloud (SIGNALS_BUCKET set): s3://<bucket>/signals/... → poll → validate → callback
+#    - Local (SIGNALS_BUCKET unset): local signals folder     → poll → validate → callback
 #
-#  Message contract with Wing B (JSON on disk):
+#  Message contract with Wing B (JSON):
 #  {
 #    "symbol":          "AAPL",
 #    "signal":          0.73,          # normalised alpha [-1.0, +1.0]
@@ -21,20 +25,22 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import os
 import threading
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional, Set
+from typing import Any, Callable, Optional
 from uuid import uuid4
 
 from config.settings import Settings, settings as default_settings
 
 logger = logging.getLogger(__name__)
+
+_MAX_SEEN_KEYS = 50_000
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -74,8 +80,9 @@ class AlphaSignal:
 
 class SignalIngestor:
     """
-    Runs a background thread that polls the local signal directory every poll_interval_s seconds.
-    On each poll, lists new signal files, parses each one,
+    Runs a background thread that polls either S3 (`SIGNALS_BUCKET`) or the
+    local signal directory every poll_interval_s seconds.
+    On each poll, lists new signal objects/files, parses each one,
     validates it, and calls on_signal(AlphaSignal) for each valid signal.
 
     Thread model: one daemon thread runs _poll_loop().
@@ -86,12 +93,15 @@ class SignalIngestor:
         self,
         on_signal: Callable[[AlphaSignal], None],
         cfg: Settings = default_settings,
+        s3_client: Any = None,
     ):
         self._on_signal = on_signal
         self._cfg = cfg
+        self._s3_client = s3_client
 
-        # Track which files we've already processed so we don't re-emit on each poll
-        self._seen_keys: Set[str] = set()
+        # Bounded FIFO cache of already-processed keys so long-running EC2
+        # deployments never re-emit seen objects or grow unbounded in memory.
+        self._seen_keys: OrderedDict[str, None] = OrderedDict()
 
         self._stop_event = threading.Event()
         self._thread = threading.Thread(
@@ -100,10 +110,52 @@ class SignalIngestor:
             daemon=True,    # daemon=True: thread dies when main thread exits
         )
 
+    def _active_bucket(self) -> str:
+        return (
+            self._cfg.signals.signals_bucket
+            or os.getenv("SIGNALS_BUCKET", "")
+        ).strip()
+
+    def _get_s3_client(self) -> Any:
+        if self._s3_client is None:
+            try:
+                import boto3
+            except ImportError as exc:
+                raise ImportError(
+                    "SIGNALS_BUCKET is configured, but boto3 is not installed. "
+                    "Install it with: pip install boto3"
+                ) from exc
+            region = (
+                self._cfg.signals.aws_region
+                or os.getenv("AWS_REGION")
+                or os.getenv("AWS_DEFAULT_REGION")
+                or ""
+            ).strip() or None
+            self._s3_client = boto3.client("s3", region_name=region)
+        return self._s3_client
+
+    def _mark_seen(self, key: str) -> None:
+        self._seen_keys[key] = None
+        while len(self._seen_keys) > _MAX_SEEN_KEYS:
+            self._seen_keys.popitem(last=False)
+
     def start(self) -> None:
-        logger.info("SignalIngestor starting — dir=%s poll=%ds",
-                    self._cfg.signals.signal_dir,
-                    self._cfg.signals.poll_interval_s)
+        bucket = self._active_bucket()
+        if bucket:
+            # Fail fast at startup if boto3 is missing when S3 mode is enabled.
+            self._get_s3_client()
+            logger.info(
+                "SignalIngestor starting — mode=s3 uri=s3://%s/%s poll=%ds",
+                bucket,
+                self._cfg.signals.signals_prefix,
+                self._cfg.signals.poll_interval_s,
+            )
+        else:
+            logger.info(
+                "SignalIngestor starting — mode=local dir=%s poll=%ds",
+                self._cfg.signals.signal_dir,
+                self._cfg.signals.poll_interval_s,
+            )
         self._thread.start()
 
     def stop(self) -> None:
@@ -115,18 +167,86 @@ class SignalIngestor:
     # ── Private ───────────────────────────────────────────────────────────────
 
     def _poll_loop(self) -> None:
-        """Main loop: poll local signal directory, process new files, sleep, repeat."""
+        """Main loop: poll S3 or local signal directory, process new files, sleep, repeat."""
         while not self._stop_event.is_set():
             try:
                 self._poll_once()
             except Exception as e:
-                # Never crash the polling thread on a transient error
+                # Log loudly without killing the daemon polling thread
                 logger.error("SignalIngestor poll error: %s", e, exc_info=True)
 
             # Wait for poll_interval_s, but wake immediately if stop() is called
             self._stop_event.wait(timeout=self._cfg.signals.poll_interval_s)
 
     def _poll_once(self) -> None:
+        """Poll S3 when SIGNALS_BUCKET is configured; otherwise scan local directories."""
+        bucket = self._active_bucket()
+        if bucket:
+            self._poll_s3(bucket)
+        else:
+            self._poll_local()
+
+    def _poll_s3(self, bucket: str) -> None:
+        """List new JSON signal objects in S3, fetch fresh ones, validate, and emit."""
+        client = self._get_s3_client()
+        raw_prefix = (self._cfg.signals.signals_prefix or "signals/").lstrip("/")
+        prefix = raw_prefix if raw_prefix.endswith("/") else f"{raw_prefix}/"
+
+        now = datetime.now(timezone.utc)
+        max_obj_age_s = self._cfg.signals.max_signal_age_s + 60
+
+        fresh_objects: list[dict[str, Any]] = []
+        token: Optional[str] = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+            if token:
+                kwargs["ContinuationToken"] = token
+            resp = client.list_objects_v2(**kwargs)
+            for obj in resp.get("Contents", []) or []:
+                key = str(obj.get("Key", ""))
+                if not key.endswith(".json"):
+                    continue
+                s3_uri = f"s3://{bucket}/{key}"
+                if s3_uri in self._seen_keys:
+                    continue
+
+                last_mod = obj.get("LastModified")
+                if isinstance(last_mod, datetime):
+                    if last_mod.tzinfo is None:
+                        last_mod = last_mod.replace(tzinfo=timezone.utc)
+                    if (now - last_mod).total_seconds() > max_obj_age_s:
+                        # Skip GetObject on historical S3 objects that are already expired
+                        self._mark_seen(s3_uri)
+                        continue
+                fresh_objects.append(obj)
+
+            if not resp.get("IsTruncated"):
+                break
+            token = resp.get("NextContinuationToken")
+
+        fresh_objects.sort(
+            key=lambda o: o.get("LastModified") or datetime.min.replace(tzinfo=timezone.utc)
+        )
+
+        new_count = 0
+        for obj in fresh_objects:
+            key = str(obj["Key"])
+            s3_uri = f"s3://{bucket}/{key}"
+            body_bytes = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+            signal = self._parse_raw_json(
+                body_bytes.decode("utf-8"),
+                key=key,
+                source_file=s3_uri,
+            )
+            if signal is not None:
+                self._on_signal(signal)
+                new_count += 1
+            self._mark_seen(s3_uri)
+
+        if new_count > 0:
+            logger.info("SignalIngestor emitted %d new S3 signals from s3://%s/%s", new_count, bucket, prefix)
+
+    def _poll_local(self) -> None:
         """Scan local signal directories, parse new files, validate, emit."""
         configured_dir = Path(self._cfg.signals.signal_dir)
         candidates = [
@@ -142,7 +262,6 @@ class SignalIngestor:
             return
 
         new_count = 0
-        # Use first existing unique directory
         unique_dirs = []
         seen_dir_paths = set()
         for d in found_dirs:
@@ -162,7 +281,7 @@ class SignalIngestor:
                     self._on_signal(signal)
                     new_count += 1
 
-                self._seen_keys.add(key)
+                self._mark_seen(key)
 
         if new_count > 0:
             logger.info("SignalIngestor emitted %d new signals", new_count)
@@ -175,13 +294,18 @@ class SignalIngestor:
             logger.error("Could not read file %s: %s", file_path, e)
             return None
 
+        return self._parse_raw_json(raw, key=file_path.name, source_file=str(file_path.name))
+
+    def _parse_raw_json(
+        self, raw: str, key: str, source_file: Optional[str] = None
+    ) -> Optional[AlphaSignal]:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
-            logger.warning("Malformed JSON in %s: %s", file_path, e)
+            logger.warning("Malformed JSON in %s: %s", key, e)
             return None
 
-        return self._validate(data, key=file_path.name, source_file=str(file_path.name))
+        return self._validate(data, key=key, source_file=source_file)
 
     def _validate(
         self, data: dict, key: str, source_file: Optional[str] = None

@@ -25,4 +25,10 @@ requests>=2.31        # SEC EDGAR Company Facts API client
 # ── .env file loading — common/config.py reads FRED_API_KEY/DATABASE_URL from .env ──
 python-dotenv>=1.0.1
 
+# ── AWS S3 — cross-instance signal exchange (SIGNALS_BUCKET via EC2 IAM role) ─
+boto3>=1.34.0
+
+# ── Testing (CI/CD) ────────────────────────────────────────────────
+pytest>=8.2.0
+
 apache-airflow>=2.8.3

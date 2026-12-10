@@ -582,192 +582,180 @@ def _finite_or_none(value: Any) -> float | None:
 def _record_training_run(bundle: dict[str, Any]) -> None:
     """Persist training metadata in the normalized 3NF model-run tables.
 
-    The 3NF schema deliberately has no best_features_json, best_params_json,
-    or details_json columns. Those values are written to child tables instead:
-    model_run_features, model_run_parameters, and model_run_details.
+    Fails loudly on database errors rather than silently swallowing persistence bugs.
     """
-    try:
-        init_tables()
-        why = build_win_explanation(bundle)
-        tm = bundle["test_metrics"]
-        split = bundle["split_summary"]
-        run_id = str(bundle["run_id"])
+    init_tables()
+    why = build_win_explanation(bundle)
+    tm = bundle["test_metrics"]
+    split = bundle["split_summary"]
+    run_id = str(bundle["run_id"])
 
-        cv_clean = bundle["cv_results"].drop(columns=["fold_maes"], errors="ignore")
-        details = {
-            "feature_set_description": FEATURE_SET_DESCRIPTIONS.get(
-                bundle["best_experiment"], ""
-            ),
-            "split_summary": split,
-            "win_explanation": why,
-            "cv_results": cv_clean.to_dict(orient="records"),
-            "fold_windows": bundle["fold_windows"].to_dict(orient="records"),
-            "permutation_importance": bundle["importance_df"].to_dict(orient="records"),
-            "fold_maes_by_model": bundle["cv_results"][
-                ["experiment", "model", "fold_maes"]
-            ].to_dict(orient="records"),
-            "tuning_results": bundle.get("tuning_df", pd.DataFrame()).to_dict(
-                orient="records"
-            ),
-        }
+    cv_clean = bundle["cv_results"].drop(columns=["fold_maes"], errors="ignore")
+    details = {
+        "feature_set_description": FEATURE_SET_DESCRIPTIONS.get(
+            bundle["best_experiment"], ""
+        ),
+        "split_summary": split,
+        "win_explanation": why,
+        "cv_results": cv_clean.to_dict(orient="records"),
+        "fold_windows": bundle["fold_windows"].to_dict(orient="records"),
+        "permutation_importance": bundle["importance_df"].to_dict(orient="records"),
+        "fold_maes_by_model": bundle["cv_results"][
+            ["experiment", "model", "fold_maes"]
+        ].to_dict(orient="records"),
+        "tuning_results": bundle.get("tuning_df", pd.DataFrame()).to_dict(
+            orient="records"
+        ),
+    }
 
-        params_clean = {
-            str(key).replace("model__", "", 1): value
-            for key, value in bundle.get("best_params", {}).items()
-        }
+    params_clean = {
+        str(key).replace("model__", "", 1): value
+        for key, value in bundle.get("best_params", {}).items()
+    }
 
-        trained_at = bundle["trained_at"]
-        if isinstance(trained_at, pd.Timestamp):
-            trained_at = trained_at.to_pydatetime()
+    trained_at = bundle["trained_at"]
+    if isinstance(trained_at, pd.Timestamp):
+        trained_at = trained_at.to_pydatetime()
 
-        parent_values = {
-            "run_id": run_id,
-            "trained_at": trained_at,
-            "training_sql": bundle["training_sql"],
-            "training_rows": int(split["total_rows"]),
-            "dev_rows": int(split["dev_rows"]),
-            "test_rows": int(split["test_rows"]),
-            "n_weeks": int(split["total_weeks"]),
-            "date_min": split["date_min"],
-            "date_max": split["date_max"],
-            "best_experiment": bundle["best_experiment"],
-            "best_model_name": bundle["best_model_name"],
-            "baseline_cv_mae": _finite_or_none(why["baseline_mae"]),
-            "best_cv_mae": _finite_or_none(why["pre_tune_cv_mae"]),
-            "tuned_cv_mae": _finite_or_none(why["tuned_cv_mae"]),
-            "runner_up_model": why["runner_up_model"],
-            "runner_up_cv_mae": _finite_or_none(why["runner_up_mae"]),
-            "test_mae_log": _finite_or_none(tm.get("mae_log")),
-            "test_rmse_log": _finite_or_none(tm.get("rmse_log")),
-            "test_r2_log": _finite_or_none(tm.get("r2_log")),
-            "test_mae_pe": _finite_or_none(tm.get("mae_pe")),
-            "test_rmse_pe": _finite_or_none(tm.get("rmse_pe")),
-            "cv_time_s": _finite_or_none(bundle.get("cv_time_s")),
-            "tune_time_s": _finite_or_none(bundle.get("tune_time_s")),
-            "total_time_s": _finite_or_none(bundle.get("total_time_s")),
-        }
+    parent_values = {
+        "run_id": run_id,
+        "trained_at": trained_at,
+        "training_sql": bundle["training_sql"],
+        "training_rows": int(split["total_rows"]),
+        "dev_rows": int(split["dev_rows"]),
+        "test_rows": int(split["test_rows"]),
+        "n_weeks": int(split["total_weeks"]),
+        "date_min": split["date_min"],
+        "date_max": split["date_max"],
+        "best_experiment": bundle["best_experiment"],
+        "best_model_name": bundle["best_model_name"],
+        "baseline_cv_mae": _finite_or_none(why["baseline_mae"]),
+        "best_cv_mae": _finite_or_none(why["pre_tune_cv_mae"]),
+        "tuned_cv_mae": _finite_or_none(why["tuned_cv_mae"]),
+        "runner_up_model": why["runner_up_model"],
+        "runner_up_cv_mae": _finite_or_none(why["runner_up_mae"]),
+        "test_mae_log": _finite_or_none(tm.get("mae_log")),
+        "test_rmse_log": _finite_or_none(tm.get("rmse_log")),
+        "test_r2_log": _finite_or_none(tm.get("r2_log")),
+        "test_mae_pe": _finite_or_none(tm.get("mae_pe")),
+        "test_rmse_pe": _finite_or_none(tm.get("rmse_pe")),
+        "cv_time_s": _finite_or_none(bundle.get("cv_time_s")),
+        "tune_time_s": _finite_or_none(bundle.get("tune_time_s")),
+        "total_time_s": _finite_or_none(bundle.get("total_time_s")),
+    }
 
-        with engine.begin() as conn:
-            # Insert/update the run-level record using only columns that exist
-            # in the normalized model_training_runs table.
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO model_training_runs (
+                    run_id, trained_at, training_sql, training_rows,
+                    dev_rows, test_rows, n_weeks, date_min, date_max,
+                    best_experiment, best_model_name, baseline_cv_mae,
+                    best_cv_mae, tuned_cv_mae, runner_up_model,
+                    runner_up_cv_mae, test_mae_log, test_rmse_log,
+                    test_r2_log, test_mae_pe, test_rmse_pe,
+                    cv_time_s, tune_time_s, total_time_s
+                ) VALUES (
+                    :run_id, :trained_at, :training_sql, :training_rows,
+                    :dev_rows, :test_rows, :n_weeks, :date_min, :date_max,
+                    :best_experiment, :best_model_name, :baseline_cv_mae,
+                    :best_cv_mae, :tuned_cv_mae, :runner_up_model,
+                    :runner_up_cv_mae, :test_mae_log, :test_rmse_log,
+                    :test_r2_log, :test_mae_pe, :test_rmse_pe,
+                    :cv_time_s, :tune_time_s, :total_time_s
+                )
+                ON CONFLICT (run_id) DO UPDATE SET
+                    trained_at = excluded.trained_at,
+                    training_sql = excluded.training_sql,
+                    training_rows = excluded.training_rows,
+                    dev_rows = excluded.dev_rows,
+                    test_rows = excluded.test_rows,
+                    n_weeks = excluded.n_weeks,
+                    date_min = excluded.date_min,
+                    date_max = excluded.date_max,
+                    best_experiment = excluded.best_experiment,
+                    best_model_name = excluded.best_model_name,
+                    baseline_cv_mae = excluded.baseline_cv_mae,
+                    best_cv_mae = excluded.best_cv_mae,
+                    tuned_cv_mae = excluded.tuned_cv_mae,
+                    runner_up_model = excluded.runner_up_model,
+                    runner_up_cv_mae = excluded.runner_up_cv_mae,
+                    test_mae_log = excluded.test_mae_log,
+                    test_rmse_log = excluded.test_rmse_log,
+                    test_r2_log = excluded.test_r2_log,
+                    test_mae_pe = excluded.test_mae_pe,
+                    test_rmse_pe = excluded.test_rmse_pe,
+                    cv_time_s = excluded.cv_time_s,
+                    tune_time_s = excluded.tune_time_s,
+                    total_time_s = excluded.total_time_s
+            """),
+            parent_values,
+        )
+
+        for table_name in (
+            "model_run_features",
+            "model_run_parameters",
+            "model_run_details",
+        ):
             conn.execute(
-                text("""
-                    INSERT INTO model_training_runs (
-                        run_id, trained_at, training_sql, training_rows,
-                        dev_rows, test_rows, n_weeks, date_min, date_max,
-                        best_experiment, best_model_name, baseline_cv_mae,
-                        best_cv_mae, tuned_cv_mae, runner_up_model,
-                        runner_up_cv_mae, test_mae_log, test_rmse_log,
-                        test_r2_log, test_mae_pe, test_rmse_pe,
-                        cv_time_s, tune_time_s, total_time_s
-                    ) VALUES (
-                        :run_id, :trained_at, :training_sql, :training_rows,
-                        :dev_rows, :test_rows, :n_weeks, :date_min, :date_max,
-                        :best_experiment, :best_model_name, :baseline_cv_mae,
-                        :best_cv_mae, :tuned_cv_mae, :runner_up_model,
-                        :runner_up_cv_mae, :test_mae_log, :test_rmse_log,
-                        :test_r2_log, :test_mae_pe, :test_rmse_pe,
-                        :cv_time_s, :tune_time_s, :total_time_s
-                    )
-                    ON CONFLICT (run_id) DO UPDATE SET
-                        trained_at = excluded.trained_at,
-                        training_sql = excluded.training_sql,
-                        training_rows = excluded.training_rows,
-                        dev_rows = excluded.dev_rows,
-                        test_rows = excluded.test_rows,
-                        n_weeks = excluded.n_weeks,
-                        date_min = excluded.date_min,
-                        date_max = excluded.date_max,
-                        best_experiment = excluded.best_experiment,
-                        best_model_name = excluded.best_model_name,
-                        baseline_cv_mae = excluded.baseline_cv_mae,
-                        best_cv_mae = excluded.best_cv_mae,
-                        tuned_cv_mae = excluded.tuned_cv_mae,
-                        runner_up_model = excluded.runner_up_model,
-                        runner_up_cv_mae = excluded.runner_up_cv_mae,
-                        test_mae_log = excluded.test_mae_log,
-                        test_rmse_log = excluded.test_rmse_log,
-                        test_r2_log = excluded.test_r2_log,
-                        test_mae_pe = excluded.test_mae_pe,
-                        test_rmse_pe = excluded.test_rmse_pe,
-                        cv_time_s = excluded.cv_time_s,
-                        tune_time_s = excluded.tune_time_s,
-                        total_time_s = excluded.total_time_s
-                """),
-                parent_values,
+                text(f"DELETE FROM {table_name} WHERE run_id = :run_id"),
+                {"run_id": run_id},
             )
 
-            # Replace any previous child records if this run_id is being saved again.
-            for table_name in (
-                "model_run_features",
-                "model_run_parameters",
-                "model_run_details",
-            ):
-                conn.execute(
-                    text(f"DELETE FROM {table_name} WHERE run_id = :run_id"),
-                    {"run_id": run_id},
-                )
+        for index, feature_name in enumerate(bundle["best_features"]):
+            conn.execute(
+                text("""
+                    INSERT INTO model_run_features
+                        (run_id, feature_name, feature_order)
+                    VALUES (:run_id, :feature_name, :feature_order)
+                """),
+                {
+                    "run_id": run_id,
+                    "feature_name": str(feature_name),
+                    "feature_order": index,
+                },
+            )
 
-            # Store selected features as ordered child records.
-            for index, feature_name in enumerate(bundle["best_features"]):
-                conn.execute(
-                    text("""
-                        INSERT INTO model_run_features
-                            (run_id, feature_name, feature_order)
-                        VALUES (:run_id, :feature_name, :feature_order)
-                    """),
-                    {
-                        "run_id": run_id,
-                        "feature_name": str(feature_name),
-                        "feature_order": index,
-                    },
-                )
+        for parameter_name, parameter_value in params_clean.items():
+            stored_value, value_type = _value_for_child_table(parameter_value)
+            conn.execute(
+                text("""
+                    INSERT INTO model_run_parameters
+                        (run_id, parameter_name, parameter_value, value_type)
+                    VALUES (:run_id, :parameter_name, :parameter_value, :value_type)
+                """),
+                {
+                    "run_id": run_id,
+                    "parameter_name": parameter_name[:100],
+                    "parameter_value": stored_value,
+                    "value_type": value_type,
+                },
+            )
 
-            # Store hyperparameters in key/value rows with their original types.
-            for parameter_name, parameter_value in params_clean.items():
-                stored_value, value_type = _value_for_child_table(parameter_value)
-                conn.execute(
-                    text("""
-                        INSERT INTO model_run_parameters
-                            (run_id, parameter_name, parameter_value, value_type)
-                        VALUES (:run_id, :parameter_name, :parameter_value, :value_type)
-                    """),
-                    {
-                        "run_id": run_id,
-                        "parameter_name": parameter_name[:100],
-                        "parameter_value": stored_value,
-                        "value_type": value_type,
-                    },
-                )
-
-            # Store diagnostics and experiment results as normalized detail rows.
-            used_keys: set[str] = set()
-            for detail_key, detail_value in _flatten_detail_values(details):
-                base_key = str(detail_key)[:150]
-                key = base_key
-                suffix = 1
-                while key in used_keys:
-                    marker = f"_{suffix}"
-                    key = f"{base_key[:150 - len(marker)]}{marker}"
-                    suffix += 1
-                used_keys.add(key)
-                stored_value, value_type = _value_for_child_table(detail_value)
-                conn.execute(
-                    text("""
-                        INSERT INTO model_run_details
-                            (run_id, detail_key, detail_value, value_type)
-                        VALUES (:run_id, :detail_key, :detail_value, :value_type)
-                    """),
-                    {
-                        "run_id": run_id,
-                        "detail_key": key,
-                        "detail_value": stored_value,
-                        "value_type": value_type,
-                    },
-                )
-
-    except Exception as exc:
-        logger.exception("Could not persist model training run %s: %s", bundle.get("run_id"), exc)
+        used_keys: set[str] = set()
+        for detail_key, detail_value in _flatten_detail_values(details):
+            base_key = str(detail_key)[:150]
+            key = base_key
+            suffix = 1
+            while key in used_keys:
+                marker = f"_{suffix}"
+                key = f"{base_key[:150 - len(marker)]}{marker}"
+                suffix += 1
+            used_keys.add(key)
+            stored_value, value_type = _value_for_child_table(detail_value)
+            conn.execute(
+                text("""
+                    INSERT INTO model_run_details
+                        (run_id, detail_key, detail_value, value_type)
+                    VALUES (:run_id, :detail_key, :detail_value, :value_type)
+                """),
+                {
+                    "run_id": run_id,
+                    "detail_key": key,
+                    "detail_value": stored_value,
+                    "value_type": value_type,
+                },
+            )
 
 
 def load_training_runs() -> pd.DataFrame:
@@ -826,8 +814,9 @@ def train_and_evaluate(
     for experiment_name, features in FEATURE_SETS.items():
         missing_cols = [col for col in features if col not in model_df.columns]
         if missing_cols:
-            logger.warning("Skipping %s; missing columns %s", experiment_name, missing_cols)
-            continue
+            raise ValueError(
+                f"Training dataset is missing required columns for {experiment_name}: {missing_cols}"
+            )
         res = compare_models(development_df, features, folds)
         res["experiment"] = experiment_name
         all_results.append(res)

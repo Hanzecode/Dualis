@@ -25,7 +25,6 @@ import pandas as pd
 import requests
 
 from common.config import (
-    ALLOW_SYNTHETIC_DATA,
     BENCHMARK_TICKER,
     FRED_API_KEY,
     FRED_SERIES,
@@ -81,9 +80,12 @@ def _normalise_yfinance_history(
     }
     out = out.rename(columns=rename)
 
-    # Some Yahoo responses omit Adj Close; fall back to Close cleanly.
-    if "adj_close" not in out.columns and "close" in out.columns:
-        out["adj_close"] = out["close"]
+    missing_price_cols = {"close", "adj_close"}.difference(out.columns)
+    if missing_price_cols:
+        raise ValueError(
+            f"yfinance response for {ticker} is missing required columns {sorted(missing_price_cols)}; "
+            "refusing to substitute unadjusted Close for Adj Close."
+        )
 
     for col in ("open", "high", "low", "close", "adj_close", "volume", "dividends", "stock_splits"):
         if col not in out.columns:
@@ -108,15 +110,13 @@ def fetch_prices(
     try:
         import yfinance as yf
     except ImportError as exc:
-        if not ALLOW_SYNTHETIC_DATA:
-            raise ImportError(
-                "Install yfinance to download price data: pip install yfinance"
-            ) from exc
-        logger.warning("yfinance missing; using synthetic prices (ALLOW_SYNTHETIC_DATA=true)")
-        return _synthetic_prices(include_benchmark=include_benchmark)
+        raise ImportError(
+            "Install yfinance to download price data: pip install yfinance"
+        ) from exc
 
     selected_period = period or HISTORY_PERIOD or "10y"
     frames: list[pd.DataFrame] = []
+    failed_tickers: list[str] = []
 
     universe: list[tuple[str, str]] = [
         (ticker, sector)
@@ -137,67 +137,21 @@ def fetch_prices(
             )
             frame = _normalise_yfinance_history(hist, ticker, sector)
             if frame.empty:
-                logger.warning("No price history returned for %s", ticker)
+                failed_tickers.append(f"{ticker} (empty history)")
                 continue
             frames.append(frame)
         except Exception as exc:
-            logger.exception("Failed to fetch price history for %s: %s", ticker, exc)
+            failed_tickers.append(f"{ticker} ({exc})")
 
-    if not frames:
-        if not ALLOW_SYNTHETIC_DATA:
-            raise RuntimeError(
-                "fetch_prices(): no price data returned for any ticker and "
-                "ALLOW_SYNTHETIC_DATA is not set."
-            )
-        logger.warning("Live price fetch empty; using synthetic prices (ALLOW_SYNTHETIC_DATA=true)")
-        return _synthetic_prices(include_benchmark=include_benchmark)
+    if failed_tickers or not frames:
+        raise RuntimeError(
+            "fetch_prices(): failed to retrieve complete live price history; "
+            f"problem tickers: {failed_tickers}"
+        )
 
     prices = pd.concat(frames, ignore_index=True)
     prices = prices.sort_values(["ticker", "trade_date"]).reset_index(drop=True)
     return prices
-
-
-def _synthetic_prices(include_benchmark: bool = True) -> pd.DataFrame:
-    """Offline synthetic OHLCV random-walk fallback (ALLOW_SYNTHETIC_DATA=true only)."""
-    rng = np.random.default_rng(seed=42)
-    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=2520)
-
-    universe: list[tuple[str, str]] = [
-        (ticker, sector)
-        for sector, symbols in SECTOR_UNIVERSE.items()
-        for ticker in symbols
-    ]
-    if include_benchmark and all(t != BENCHMARK_TICKER for t, _ in universe):
-        universe.append((BENCHMARK_TICKER, "Benchmark"))
-
-    frames: list[pd.DataFrame] = []
-    for ticker, sector in universe:
-        rets = rng.normal(loc=0.0003, scale=0.018, size=len(dates))
-        close = 100.0 * np.cumprod(1.0 + rets)
-        open_ = close * (1.0 + rng.normal(0.0, 0.003, size=len(dates)))
-        high = np.maximum(open_, close) * (1.0 + rng.uniform(0.0, 0.012, size=len(dates)))
-        low = np.minimum(open_, close) * (1.0 - rng.uniform(0.0, 0.012, size=len(dates)))
-        volume = rng.lognormal(mean=15, sigma=0.4, size=len(dates)).astype(int)
-
-        frames.append(
-            pd.DataFrame(
-                {
-                    "trade_date": dates,
-                    "ticker": ticker,
-                    "sector": sector,
-                    "open": open_,
-                    "high": high,
-                    "low": low,
-                    "close": close,
-                    "adj_close": close,
-                    "volume": volume,
-                    "dividends": 0.0,
-                    "stock_splits": 0.0,
-                }
-            )
-        )
-
-    return pd.concat(frames, ignore_index=True)[PRICE_COLUMNS]
 
 
 # ─── SEC EDGAR Quarterly Fundamentals ─────────────────────────────────────────
@@ -571,20 +525,18 @@ def fetch_sec_quarterly_fundamentals(
     try:
         ticker_map = _ticker_cik_map(headers, cache_path)
     except Exception as exc:
-        if not ALLOW_SYNTHETIC_DATA:
-            raise RuntimeError(
-                f"fetch_sec_quarterly_fundamentals(): failed to load SEC ticker map ({exc})"
-            ) from exc
-        logger.warning("SEC ticker map failed (%s); using synthetic fundamentals", exc)
-        return _synthetic_sec_fundamentals(target_universe)
+        raise RuntimeError(
+            f"fetch_sec_quarterly_fundamentals(): failed to load SEC ticker map ({exc})"
+        ) from exc
 
     results: list[pd.DataFrame] = []
+    failed_tickers: list[str] = []
     for sector, tickers in target_universe.items():
         for raw_ticker in tickers:
             ticker = raw_ticker.upper()
             cik = ticker_map.get(ticker)
             if not cik:
-                logger.warning("No SEC CIK mapping found for %s", ticker)
+                failed_tickers.append(f"{ticker} (missing SEC CIK)")
                 continue
 
             company_url = SEC_FACTS_URL.format(cik=cik)
@@ -604,54 +556,21 @@ def fetch_sec_quarterly_fundamentals(
                 if not company_frame.empty:
                     results.append(company_frame)
                 else:
-                    logger.warning("No supported SEC XBRL facts found for %s", ticker)
-            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-                logger.exception("SEC data retrieval failed for %s: %s", ticker, exc)
+                    failed_tickers.append(f"{ticker} (no supported US-GAAP XBRL facts)")
             except Exception as exc:
-                logger.exception("Unexpected error processing %s: %s", ticker, exc)
+                failed_tickers.append(f"{ticker} ({exc})")
 
             time.sleep(0.15)  # Conservative SEC request pacing.
 
-    if not results:
-        if not ALLOW_SYNTHETIC_DATA:
-            raise RuntimeError(
-                "fetch_sec_quarterly_fundamentals(): no SEC fundamentals retrieved."
-            )
-        return _synthetic_sec_fundamentals(target_universe)
+    if failed_tickers or not results:
+        raise RuntimeError(
+            "fetch_sec_quarterly_fundamentals(): failed to retrieve complete SEC XBRL facts; "
+            f"problem tickers: {failed_tickers}"
+        )
 
     output = pd.concat(results, ignore_index=True)
     output = output.sort_values(["ticker", "available_date"]).reset_index(drop=True)
     return output[SEC_OUTPUT_COLUMNS]
-
-
-def _synthetic_sec_fundamentals(universe: dict[str, list[str]]) -> pd.DataFrame:
-    """Offline synthetic quarterly fundamentals fallback (ALLOW_SYNTHETIC_DATA=true only)."""
-    rng = np.random.default_rng(seed=7)
-    period_ends = pd.date_range(end=pd.Timestamp.today().normalize(), periods=40, freq="QE")
-    rows: list[dict[str, Any]] = []
-    for sector, tickers in universe.items():
-        for ticker in tickers:
-            base_eps = rng.uniform(2.0, 12.0)
-            base_margin = rng.uniform(0.08, 0.30)
-            base_growth = rng.uniform(0.01, 0.22)
-            for idx, pe_date in enumerate(period_ends):
-                ttm_eps = max(0.5, base_eps * (1.0 + 0.01 * idx + rng.normal(0, 0.05)))
-                rows.append(
-                    {
-                        "ticker": ticker,
-                        "sector": sector,
-                        "period_end": pe_date,
-                        "available_date": pe_date + pd.Timedelta(days=35),
-                        "availability_method": "synthetic_fallback",
-                        "net_income_q": ttm_eps * 1e8,
-                        "diluted_eps_q": ttm_eps / 4.0,
-                        "total_assets": 5e10,
-                        "rev_growth": base_growth + rng.normal(0, 0.02),
-                        "margin": np.clip(base_margin + rng.normal(0, 0.015), 0.01, 0.6),
-                        "ttm_eps": ttm_eps,
-                    }
-                )
-    return pd.DataFrame(rows)[SEC_OUTPUT_COLUMNS]
 
 
 # ─── Macroeconomic Data (FRED / ALFRED) ───────────────────────────────────────
@@ -712,25 +631,24 @@ def fetch_macro(start_date: str | None = None) -> pd.DataFrame:
     - Daily market series (DGS10, VIXCLS): available next business day.
     - Released series (CPIAUCSL, UNRATE): first-release vintage via ALFRED.
     """
-    if not FRED_API_KEY:
-        if ALLOW_SYNTHETIC_DATA:
-            logger.warning("FRED_API_KEY missing; using synthetic macro (ALLOW_SYNTHETIC_DATA=true)")
-            return _synthetic_macro(start_date)
-        logger.warning("FRED_API_KEY is not configured; economic features will be omitted.")
-        return pd.DataFrame(columns=_MACRO_EMPTY_COLS)
+    if not FRED_API_KEY or not FRED_API_KEY.strip():
+        raise RuntimeError(
+            "fetch_macro(): FRED_API_KEY is required in wing-bb/.env or environment; "
+            "refusing to run with empty or fabricated macro indicators."
+        )
 
     try:
         from fredapi import Fred
-    except ImportError:
-        if ALLOW_SYNTHETIC_DATA:
-            return _synthetic_macro(start_date)
-        logger.warning("fredapi is not installed; economic features will be omitted.")
-        return pd.DataFrame(columns=_MACRO_EMPTY_COLS)
+    except ImportError as exc:
+        raise ImportError(
+            "Install fredapi to download FRED/ALFRED macro data: pip install fredapi"
+        ) from exc
 
     start = pd.to_datetime(start_date or WARMUP_START or "2014-01-01")
-    fred = Fred(api_key=FRED_API_KEY)
+    fred = Fred(api_key=FRED_API_KEY.strip())
 
     frames: list[pd.DataFrame] = []
+    failed_series: list[str] = []
     for series_id, series_name in FRED_SERIES.items():
         try:
             if series_id in FRED_DAILY_SERIES:
@@ -738,57 +656,20 @@ def fetch_macro(start_date: str | None = None) -> pd.DataFrame:
             else:
                 out = _fetch_first_release(fred, series_id, series_name, start)
         except Exception as exc:
-            logger.warning("Failed to fetch FRED series %s: %s", series_id, exc)
+            failed_series.append(f"{series_id} ({exc})")
             continue
-        if not out.empty:
-            frames.append(out)
+        if out.empty:
+            failed_series.append(f"{series_id} (empty series)")
+            continue
+        frames.append(out)
 
-    if not frames:
-        if ALLOW_SYNTHETIC_DATA:
-            return _synthetic_macro(start_date)
-        return pd.DataFrame(columns=_MACRO_EMPTY_COLS)
+    if failed_series or not frames:
+        raise RuntimeError(
+            f"fetch_macro(): failed to retrieve complete FRED/ALFRED macro data: {failed_series}"
+        )
 
     return (
         pd.concat(frames, ignore_index=True)
         .sort_values(["series_id", "available_date"])
         .reset_index(drop=True)
     )
-
-
-def _synthetic_macro(start_date: str | None = None) -> pd.DataFrame:
-    """Offline synthetic macro fallback (ALLOW_SYNTHETIC_DATA=true only)."""
-    rng = np.random.default_rng(seed=11)
-    start = pd.to_datetime(start_date or WARMUP_START or "2014-01-01")
-    dates = pd.bdate_range(start=start, end=pd.Timestamp.today().normalize())
-
-    params = {
-        "DGS10": (4.0, 0.0, 0.04),
-        "CPIAUCSL": (240.0, 0.03, 0.05),
-        "UNRATE": (4.2, 0.0, 0.02),
-        "VIXCLS": (18.0, 0.0, 0.60),
-    }
-
-    frames: list[pd.DataFrame] = []
-    for series_id, name in FRED_SERIES.items():
-        level, drift, noise = params.get(series_id, (10.0, 0.0, 0.1))
-        if series_id in FRED_DAILY_SERIES:
-            obs_dates = dates
-            avail_dates = obs_dates + pd.offsets.BDay(1)
-        else:
-            obs_dates = pd.date_range(start=start, end=pd.Timestamp.today().normalize(), freq="MS")
-            avail_dates = obs_dates + pd.Timedelta(days=15)
-
-        values = level + np.cumsum(drift + rng.normal(0, noise, len(obs_dates)))
-        frames.append(
-            pd.DataFrame(
-                {
-                    "series_id": series_id,
-                    "series_name": name,
-                    "observation_date": obs_dates,
-                    "available_date": avail_dates,
-                    "value": values,
-                }
-            )
-        )
-
-    return pd.concat(frames, ignore_index=True)[_MACRO_EMPTY_COLS]
